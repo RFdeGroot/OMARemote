@@ -100,6 +100,10 @@ class Clipboard
 	void setEnabled(bool on) { m_enabled = on && m_seat.hasClipboard(); }
 	bool enabled() const { return m_enabled; }
 	void setSharePasswords(bool on) { m_sharePasswords = on; }
+	// The server lists "lock-state", so it is Gliff 0.5 or later: it drops an offer of ours that
+	// has not seen its latest one (our offers say so, see m_seenServer), so a server offer that
+	// crossed ours is the one that stands.
+	void setServerDropsCrossed(bool on) { m_serverDropsCrossed = on; }
 	void enableForTests() { m_enabled = true; } // gliff-proto-test: a seat without a compositor
 	void setFocused(bool focused);
 	// The first picture of this connection is on screen.
@@ -155,6 +159,8 @@ class Clipboard
 
 	// What we offered the remote, and the local selection it stands for.
 	uint32_t m_localSerial = 0;
+	uint32_t m_seenServer = 0; // the serial of the latest server offer processed; every offer of ours carries it
+	bool m_serverDropsCrossed = false;
 	std::vector<std::string> m_offeredMimes;
 	std::vector<std::string> m_localMimes; // the local selection's own mime types
 	std::vector<ClipboardFile> m_localFiles;

@@ -98,6 +98,8 @@ struct Session
 	bool isSelf = false;               // the host offered one of them: it is this computer
 
 	bool welcomed = false; // HelloAck arrived
+	bool serverLocks = false; // the server lists "lock-state": it takes Locks
+	bool endedByHost = false; // the host ended the session on purpose (error 257): not reconnected
 	bool connected = false; // the first picture is drawn
 	bool headless = false;
 	gliff::StreamConfig stream;
@@ -854,10 +856,21 @@ static void cursor_shape(const gliff::CursorShape& c, const uint8_t* argb)
 
 // ---------------------------------------------------------------- server messages
 
+// Our Caps Lock and Num Lock for the server's virtual keyboard: once per connection (at the first
+// picture) and whenever the keyboard starts going to this session (the view's "focus"), as Gliff's
+// own client does. Only to a server that lists "lock-state"; nothing when no keyboard here has LEDs.
+static void send_locks()
+{
+	bool caps = false, num = false;
+	if (g.serverLocks && g.connected && gliff::Seat::lockState(caps, num))
+		send_msg(gliff::locks(caps, num));
+}
+
 static void on_connected()
 {
 	g.connected = true;
 	g.retries = 0;
+	send_locks();
 	if (g.clip)
 		g.clip->pictureShown();
 	// The supervisor reads this line as "connected".
@@ -885,6 +898,8 @@ static bool handle_message(const uint8_t* body, uint32_t bodyLen, const uint8_t*
 				break;
 			g.welcomed = true;
 			g.headless = m.headless;
+			g.serverLocks = std::find(m.features.begin(), m.features.end(), gliff::FEATURE_LOCK_STATE) != m.features.end();
+			g.clip->setServerDropsCrossed(g.serverLocks); // the same release: it checks seen_server too
 			log("session on %s%s, protocol %u", m.output.c_str(), m.headless ? " (private screen)" : "", m.version);
 			if (g.headless)
 				g.cursorState = "cursor-hide";
@@ -963,6 +978,16 @@ static bool handle_message(const uint8_t* body, uint32_t bodyLen, const uint8_t*
 			if (!gliff::decode(r, n, m))
 				break;
 			log("server error %u: %s", m.code, m.message.c_str());
+			if (m.code == gliff::ERROR_ENDED_BY_HOST)
+			{
+				// The host ended the session on purpose (it was closed there, or this client was
+				// replaced): the dropped connection is not retried, and a session that was up simply ends.
+				g.endedByHost = true;
+				g.failure = "Disconnected by the host";
+				if (!m.message.empty())
+					g.failure += ": " + m.message.substr(0, 200);
+				return false;
+			}
 			if (gliff::incompatible(m.code) || !g.connected)
 			{
 				g.failure = m.message.empty() ? "The server refused the session" : m.message;
@@ -1231,6 +1256,8 @@ static void handle_line(const std::string& line)
 	{
 		g.focused = cmd == "focus";
 		g.clip->setFocused(g.focused);
+		if (g.focused)
+			send_locks();
 	}
 	else if (cmd == "clip-cancel" && w.size() >= 2)
 		g.clip->cancel(uint32_t(num(1)));
@@ -1307,6 +1334,8 @@ static bool start_server()
 	g.hostKeyDeclined = false;
 	g.isSelf = false;
 	g.welcomed = false;
+	g.serverLocks = false;
+	g.endedByHost = false;
 	g.stream = {};
 	g.haveStream = false;
 	free_decoder();
@@ -1341,7 +1370,7 @@ static bool start_server()
 	const std::vector<uint8_t> chroma = g.hw && !g.hwBroken
 	                                        ? std::vector<uint8_t>{ gliff::CHROMA_DUAL420, gliff::CHROMA_SINGLE420 }
 	                                        : std::vector<uint8_t>{ gliff::CHROMA_SINGLE420 };
-	send_msg(gliff::hello(g.seat.keymap(), kMaxStreamW, kMaxStreamH, chroma));
+	send_msg(gliff::hello(g.seat.keymap(), kMaxStreamW, kMaxStreamH, chroma, gliff::ourFeatures()));
 	g.clip->setFocused(g.focused);
 	return true;
 }
@@ -1499,6 +1528,13 @@ int main(int argc, char** argv)
 					}
 					send_stats_line("health=bad why=reconnecting");
 					continue;
+				}
+				// The host's own end is a normal disconnect once the session was up.
+				if (g.endedByHost && g.connected)
+				{
+					log("%s", g.failure.c_str());
+					rc = 0;
+					break;
 				}
 				rc = protocol ? (g.welcomed ? 147 : 131) : code == 0 && g.connected ? 0 : g.connected || g.retries ? 147 : 131;
 				break;

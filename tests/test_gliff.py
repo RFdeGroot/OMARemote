@@ -46,6 +46,16 @@ class Protocol(unittest.TestCase):
         self.assertEqual(session.SSH_FAILED_RE.findall(out), [])
 
 
+class Capture(unittest.TestCase):
+    def test_shortcuts_are_captured_only_while_connected(self):
+        """Gliff#142: while connecting, reconnecting or ended the compositor keeps its shortcuts, so a
+        session that does not answer can be left with them. (No offscreen harness loads SessionView.)"""
+        with open(os.path.join(HERE, "..", "ui", "SessionView.qml"), encoding="utf-8") as f:
+            source = f.read()
+        self.assertRegex(source, r'captureShortcuts: !!root\.session && root\.session\.protocol === "gliff" && root\.showDesktop\n')
+        self.assertIn('readonly property bool showDesktop: view.state === "connected" && live', source)
+
+
 class Reconnect(unittest.TestCase):
     def test_a_new_clipboard_gets_what_the_one_before_it_knew(self):
         """gliff-proto-test covers Clipboard's handover; this that start_server hands it on."""
@@ -202,9 +212,15 @@ def send(variant, fields, payload=b""):
     sys.stdout.buffer.flush()
 
 width, height, picture = int(sys.argv[1]), int(sys.argv[2]), open(sys.argv[3], "rb").read()
-send(0, [1, [False, "DP-1"], [["DP-1", width, height, 1000]], []])
+import os
+send(0, [1, [False, "DP-1"], [["DP-1", width, height, 1000]], json.loads(os.environ.get("FAKE_FEATURES", "[]"))])
 send(1, [1, 2, None, width, height, 1000, b"", None, width, height, 60])
 send(2, [1, 0, True, [[0, 0, width, height]], len(picture), 0], picture)
+# FAKE_ERROR: the code the host ends the session with (a message of 257 is "ended by the host").
+if os.environ.get("FAKE_ERROR"):
+    time.sleep(0.3)
+    send(9, [int(os.environ["FAKE_ERROR"]), os.environ.get("FAKE_ERROR_TEXT", ""), None])
+    sys.exit(1)
 
 # The client's scroll messages (PointerAxis), one line each into argv[4] when it is given.
 def item(b, i):
@@ -241,11 +257,15 @@ def exact(n):
     return data
 
 axes = open(sys.argv[4], "w", buffering=1) if len(sys.argv) > 4 else None
+# FAKE_LOG: every message of the client, one JSON line each.
+log = open(os.environ["FAKE_LOG"], "w", buffering=1) if os.environ.get("FAKE_LOG") else None
 while True:
     blen, plen = struct.unpack("<II", exact(8))
     body = exact(blen)
     exact(plen)
     msg, _ = item(body, 0)
+    if log and msg[0] != 6:
+        log.write(json.dumps(msg, default=lambda b: b.decode("latin-1")) + "\n")
     if axes and msg[0] == 5:
         axes.write(json.dumps(msg[1]) + "\n")
 '''
@@ -266,7 +286,7 @@ class Decoder(unittest.TestCase):
                         "-frames:v", "1", "-c:v", "libx264", "-preset", "ultrafast", "-f", "h264", path], check=True)
         return path
 
-    def run_session(self, stream, picture, extra=()):
+    def run_session(self, stream, picture, extra=(), env=None):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d)
         self.dir = d
@@ -276,7 +296,7 @@ class Decoder(unittest.TestCase):
         w, h = stream
         args = [sys.executable, "-I", server, str(w), str(h), self.picture(d, picture), *extra]
         p = subprocess.Popen([GLIFF], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             env=dict(os.environ, OMAREMOTE_SOCKET=os.path.join(d, "s")), text=True)
+                             env=dict(os.environ, OMAREMOTE_SOCKET=os.path.join(d, "s"), **(env or {})), text=True)
         self.addCleanup(p.stdout.close)
         self.addCleanup(lambda: p.poll() is None and p.kill())
         p.stdin.write("host=pc.lan\nvideo=cpu\nclipboard=0\n" + "".join(f"arg={a}\n" for a in args))
@@ -323,6 +343,96 @@ class Decoder(unittest.TestCase):
         p.terminate()
         p.wait(5)
         self.assertEqual(got, want)
+
+    def connected(self, p):
+        """The session's log lines, read in the background, once it shows its first picture."""
+        lines = []
+        threading.Thread(target=lambda: lines.extend(p.stdout), daemon=True).start()
+        deadline = time.monotonic() + 10
+        while not any("desktop is" in l for l in lines):
+            self.assertTrue(time.monotonic() < deadline and p.poll() is None, "".join(lines))
+            time.sleep(0.02)
+        return lines
+
+    def sent(self, path, variant, count=1, timeout=5):
+        """What the client sent of a message number (the fake server's FAKE_LOG), once there are count."""
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                with open(path) as f:
+                    got = [m[1] for m in map(json.loads, f) if m[0] == variant]
+            except FileNotFoundError:
+                got = []
+            if len(got) >= count or time.monotonic() > deadline:
+                return got
+            time.sleep(0.02)
+
+    def leds(self, caps, num):
+        """A /sys/class/leds of its own (OMAREMOTE_LEDS) with one keyboard's Caps and Num Lock."""
+        d = os.path.join(tempfile.mkdtemp(), "leds")
+        self.addCleanup(shutil.rmtree, os.path.dirname(d))
+        for name, on in (("capslock", caps), ("numlock", num), ("scrolllock", True)):
+            os.makedirs(os.path.join(d, f"input9::{name}"))
+            with open(os.path.join(d, f"input9::{name}", "brightness"), "w") as f:
+                f.write("1\n" if on else "0\n")
+        return d
+
+    def test_the_host_ending_the_session_is_not_reconnected(self):
+        """Error 257 (gliff#87): the host ended it on purpose. A dropped link is tried again, this is not;
+        a session that was up ends as a normal disconnect (exit 0, no error in the tab)."""
+        p = self.run_session((64, 40), "64x40", env={"FAKE_ERROR": "257", "FAKE_ERROR_TEXT": "closed on the host"})
+        rc = p.wait(15)
+        log = p.stdout.read()
+        self.assertIn("Disconnected by the host: closed on the host", log)
+        self.assertNotIn("reconnecting", log)
+        self.assertNotIn("connection failed", log)
+        self.assertEqual(rc, 0, log)
+        self.assertIsNone(session.describe_exit(rc, log, "gliff"))
+
+    def test_another_error_after_the_picture_is_still_retried(self):
+        """256 (setup failed) is no end: the connection is tried again, as before 257 existed."""
+        p = self.run_session((64, 40), "64x40", env={"FAKE_ERROR": "256", "FAKE_ERROR_TEXT": "setup"})
+        lines = []
+        threading.Thread(target=lambda: lines.extend(p.stdout), daemon=True).start()
+        deadline = time.monotonic() + 10
+        while not any("reconnecting" in l for l in lines) and time.monotonic() < deadline and p.poll() is None:
+            time.sleep(0.02)
+        p.terminate()
+        p.wait(5)
+        self.assertTrue(any("reconnecting" in l for l in lines), "".join(lines))
+
+    def test_hello_lists_lock_state_and_locks_go_to_a_server_that_lists_it(self):
+        """Caps and Num Lock (gliff#143): Hello lists "lock-state"; with a server that lists it too, Locks goes
+        once the first picture is up and again whenever the view takes the keyboard."""
+        log = os.path.join(tempfile.mkdtemp(), "log")
+        self.addCleanup(shutil.rmtree, os.path.dirname(log))
+        p = self.run_session((64, 40), "64x40", env={"FAKE_FEATURES": '["lock-state"]', "FAKE_LOG": log,
+                                                     "OMAREMOTE_LEDS": self.leds(False, True)})
+        self.connected(p)
+        hello = self.sent(log, 0)
+        self.assertEqual(hello[0][2][4], ["lock-state"])
+        self.assertEqual(self.sent(log, 17), [[False, True]])
+        ui = socket.socket(socket.AF_UNIX)
+        self.addCleanup(ui.close)
+        ui.connect(os.path.join(self.dir, "s"))
+        ui.sendall(b"blur\nfocus\n")
+        self.assertEqual(self.sent(log, 17, 2), [[False, True], [False, True]])
+        p.terminate()
+        p.wait(5)
+
+    def test_a_server_without_lock_state_gets_no_locks(self):
+        log = os.path.join(tempfile.mkdtemp(), "log")
+        self.addCleanup(shutil.rmtree, os.path.dirname(log))
+        p = self.run_session((64, 40), "64x40", env={"FAKE_LOG": log, "OMAREMOTE_LEDS": self.leds(True, True)})
+        self.connected(p)
+        ui = socket.socket(socket.AF_UNIX)
+        self.addCleanup(ui.close)
+        ui.connect(os.path.join(self.dir, "s"))
+        ui.sendall(b"focus\nkey 1 30\nkey 0 30\n")  # a key after the focus: everything before it was read
+        self.assertEqual(len(self.sent(log, 2, 2)), 2)
+        self.assertEqual(self.sent(log, 17, 1, timeout=0.3), [])
+        p.terminate()
+        p.wait(5)
 
     def test_a_stream_larger_than_asked_for_ends_the_session(self):
         p = self.run_session((12000, 12000), "64x40")

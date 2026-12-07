@@ -21,6 +21,12 @@ constexpr size_t HEADER_LEN = 8;
 constexpr uint32_t MAX_FRAME_BODY = 1 << 20;
 constexpr uint32_t MAX_FRAME_PAYLOAD = 128u * 1024 * 1024;
 
+// Optional behaviours, listed by both ends in the handshake; one is used only when both list it.
+// "lock-state": the client sends Locks (Caps and Num Lock), see locks().
+constexpr const char* FEATURE_LOCK_STATE = "lock-state";
+// What Hello lists: what this client supports.
+inline std::vector<std::string> ourFeatures() { return { FEATURE_LOCK_STATE }; }
+
 enum Codec : uint8_t { CODEC_RAW_BGRA = 0, CODEC_H264 = 1 };
 enum Chroma : uint8_t { CHROMA_NATIVE444 = 0, CHROMA_DUAL420 = 1, CHROMA_SINGLE420 = 2 };
 
@@ -134,6 +140,17 @@ inline std::string keymap(const std::string& text)
 	return out;
 }
 
+// The Caps Lock and Num Lock as they are here, for a server that lists "lock-state": the remote's
+// virtual keyboard starts with no locks, and one toggled while the keyboard was elsewhere never
+// reached it. Not on every change: the lock key itself is forwarded and toggles both ends.
+inline std::string locks(bool caps, bool num)
+{
+	std::string out = variant(17, 2);
+	cbor::boolean(out, caps);
+	cbor::boolean(out, num);
+	return out;
+}
+
 inline std::string pong(uint64_t t)
 {
 	std::string out = variant(16, 1);
@@ -162,15 +179,19 @@ inline void clipboardFiles(std::string& out, const std::vector<ClipboardFile>& f
 	}
 }
 
+// seenServer: the serial of the latest server offer this client has processed. A server that has a
+// selection of its own drops an offer that has not seen it, so when both sides copy at once the
+// host's copy wins (an older client leaves the field out, and is always taken).
 inline std::string clipboardOffer(uint32_t serial, const std::vector<std::string>& mimes,
-                                  const std::vector<ClipboardFile>& files)
+                                  const std::vector<ClipboardFile>& files, uint32_t seenServer)
 {
-	std::string out = variant(8, 3);
+	std::string out = variant(8, 4);
 	cbor::uint(out, serial);
 	cbor::array(out, mimes.size());
 	for (const auto& m : mimes)
 		cbor::text(out, m);
 	clipboardFiles(out, files);
+	cbor::uint(out, seenServer);
 	return out;
 }
 
@@ -241,7 +262,12 @@ struct HelloAck
 	bool headless = false;
 	std::string output;
 	std::vector<OutputInfo> outputs;
+	std::vector<std::string> features; // what the server supports (at most MAX_FEATURES, short names)
 };
+
+// Limits on the features a server may list: the rest are ignored.
+constexpr size_t MAX_FEATURES = 32;
+constexpr size_t MAX_FEATURE_LEN = 64;
 
 struct StreamConfig
 {
@@ -329,7 +355,18 @@ inline bool decode(cbor::Reader& r, int64_t n, HelloAck& m)
 		rest(r, f, 4);
 		m.outputs.push_back(o);
 	}
-	r.skip(); // features
+	const int64_t features = r.array();
+	for (int64_t i = 0; i < features && !r.bad; i++)
+	{
+		if (m.features.size() >= MAX_FEATURES)
+		{
+			r.skip();
+			continue;
+		}
+		std::string f = r.text();
+		if (f.size() <= MAX_FEATURE_LEN)
+			m.features.push_back(std::move(f));
+	}
 	rest(r, n, 4);
 	return !r.bad;
 }
@@ -438,6 +475,7 @@ struct ClipOffer
 	uint32_t serial = 0;
 	std::vector<std::string> mimes;
 	std::vector<ClipboardFile> files;
+	// A 4th element (the server's own seen_server, which servers leave out) is skipped: not used.
 };
 
 struct ClipRequest
@@ -553,6 +591,10 @@ enum ServerVariant : int64_t
 	S_ERROR = 9,
 	S_PING = 12,
 };
+
+// The host ended the session on purpose: the client does not reconnect it. (256: setup failed, a
+// client may reconnect.)
+constexpr uint32_t ERROR_ENDED_BY_HOST = 257;
 
 // Codes 1 to 255 mean the two ends cannot work together.
 inline bool incompatible(uint32_t code) { return code >= 1 && code < 256; }

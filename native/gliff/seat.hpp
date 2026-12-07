@@ -39,6 +39,16 @@ class Seat
 	const std::string& keymap() const { return m_keymap; }
 	std::function<void()> onKeymap; // the keymap changed
 
+	// ---- Caps Lock and Num Lock
+	// Whether any keyboard here has its Caps Lock or Num Lock on. False when no keyboard has such
+	// LEDs (nothing known: nothing is sent).
+	//
+	// Not from our own wl_keyboard: this process has no window, so the compositor never gives it the
+	// keyboard focus, and wl_keyboard.modifiers (the locked mods) only comes with a focus. The
+	// compositor keeps every keyboard's LEDs in step with the locks, and the kernel lists them
+	// (/sys/class/leds/<input>::capslock), readable by anyone, so this reads those.
+	static bool lockState(bool& caps, bool& num);
+
 	// ---- clipboard
 	bool hasClipboard() const { return m_device != nullptr; }
 	// The local selection's mime types; empty when there is none, or it is ours.

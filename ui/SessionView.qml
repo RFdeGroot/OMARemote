@@ -138,7 +138,9 @@ Item {
         desktopScale: root.connection && (root.connection.protocol || "rdp") === "rdp" && root.connection.scale !== "auto"
                       ? parseInt(root.connection.scale) : 0
         focus: root.current
-        captureShortcuts: !!root.session && root.session.protocol === "gliff"
+        // Only while connected: while connecting, reconnecting or ended, the compositor keeps its shortcuts
+        // (so the user can still switch away from a session that is not answering).
+        captureShortcuts: !!root.session && root.session.protocol === "gliff" && root.showDesktop
         // The connection's Clipboard switch; SSH always shares (copying a selection, pasting): its
         // switch is for OSC 52, which omaremote-ssh drops itself. Gliff's session process shares
         // the clipboard itself, so its view never touches it.

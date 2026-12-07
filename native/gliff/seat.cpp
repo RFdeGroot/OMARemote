@@ -4,10 +4,12 @@
 
 #include <wayland-client.h>
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 namespace gliff
@@ -205,6 +207,44 @@ void Seat::gotKeymap(int fd, unsigned format, unsigned size)
 		if (!first && onKeymap)
 			onKeymap();
 	}
+}
+
+// ---------------------------------------------------------------- Caps Lock and Num Lock
+
+bool Seat::lockState(bool& caps, bool& num)
+{
+	// OMAREMOTE_LEDS: another folder of the same layout, for tests.
+	const char* env = getenv("OMAREMOTE_LEDS");
+	const std::string dir = env && *env ? env : "/sys/class/leds";
+	DIR* d = opendir(dir.c_str());
+	if (!d)
+		return false;
+	caps = num = false;
+	bool found = false;
+	int seen = 0;
+	while (dirent* e = readdir(d))
+	{
+		if (++seen > 4096) // a folder this long is not the kernel's
+			break;
+		const std::string name = e->d_name;
+		const bool isCaps = name.size() > 10 && name.compare(name.size() - 10, 10, "::capslock") == 0;
+		const bool isNum = name.size() > 9 && name.compare(name.size() - 9, 9, "::numlock") == 0;
+		if (!isCaps && !isNum)
+			continue;
+		const int fd = open((dir + "/" + name + "/brightness").c_str(), O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		char buf[16] = {};
+		const ssize_t n = read(fd, buf, sizeof buf - 1);
+		close(fd);
+		if (n <= 0)
+			continue;
+		found = true;
+		if (atoi(buf) > 0)
+			(isCaps ? caps : num) = true;
+	}
+	closedir(d);
+	return found;
 }
 
 // ---------------------------------------------------------------- clipboard: the local selection

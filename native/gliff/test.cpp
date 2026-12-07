@@ -359,6 +359,36 @@ struct ClipboardTest
 			expect(!c.m_remoteWaited, "a crossing first offer ends the wait too");
 		}
 		{
+			// Every offer of ours says which server offer it has seen: the last one processed, a
+			// crossed one too. A server of Gliff 0.5 drops ours then; an older one keeps it.
+			std::vector<std::string> sent;
+			const auto keep = [&sent](const std::string& body, const std::string&) { sent.push_back(body); };
+			seat.m_selMimes = { "text/plain" };
+			Clipboard c(seat, keep, ui);
+			c.m_enabled = true;
+			c.m_focused = true;
+			c.m_serverOffered = true;
+			c.localChanged();
+			expect(sent.size() == 1 && sent.back() == gliff::clipboardOffer(1, c.m_offeredMimes, {}, 0),
+			       "an offer before any server offer has seen nothing (0)");
+			c.onOffer(offer(5)); // crossed ours
+			expect(c.m_seenServer == 5 && !c.m_haveRemote, "an older server keeps ours: the crossing offer is not taken");
+			c.localChanged();
+			expect(sent.size() == 2 && sent.back() == gliff::clipboardOffer(2, c.m_offeredMimes, {}, 5),
+			       "the next offer has seen the one that crossed");
+
+			Clipboard n(seat, keep, ui);
+			n.m_enabled = true;
+			n.m_focused = true;
+			n.m_serverOffered = true;
+			n.setServerDropsCrossed(true);
+			n.localChanged();
+			n.onOffer(offer(1)); // crossed ours: the server dropped ours
+			expect(n.m_haveRemote && n.m_remoteApplied && !n.m_localOffered && n.m_seenServer == 1,
+			       "a server that checks seen_server wins a crossing: the host's copy is taken");
+			seat.m_selMimes.clear();
+		}
+		{
 			// Copied here after that copy: nothing waits any more.
 			Clipboard old(seat, send, ui);
 			old.m_enabled = true;
@@ -542,7 +572,7 @@ static void clipboard_tests()
 	// Encodings: [variant, [fields]], the item as [0, [mime]] or [1, [index]].
 	encodes(gliff::clipboardRequest(1, 2, "t"), "8209830102820081" "6174", "ClipboardRequest mime");
 	encodes(gliff::clipboardRequest(3, 2, "", 5), "820983030282018105", "ClipboardRequest file");
-	encodes(gliff::clipboardOffer(7, { "t" }, { { "a", 1, false } }), "8208830781617481836161" "01f4", "ClipboardOffer");
+	encodes(gliff::clipboardOffer(7, { "t" }, { { "a", 1, false } }, 3), "8208840781617481836161" "01f403", "ClipboardOffer");
 	encodes(gliff::clipboardData(1, 0, 3, true), "820a84010003f5", "ClipboardData");
 	encodes(gliff::clipboardAck(1, 300), "820d820119012c", "ClipboardAck");
 	encodes(gliff::clipboardAbort(1), "820e8101", "ClipboardAbort");
@@ -748,6 +778,11 @@ int main()
 	encodes(gliff::pointerAxis(1, -3.0, std::nullopt), "82058401fbc008000000000000f6f4", "PointerAxis, a trackpad");
 	encodes(gliff::pointerAxis(0, 0.0, std::nullopt, true), "82058400fb0000000000000000f6f5", "PointerAxis, stop");
 	encodes(gliff::pong(7), "82108107", "Pong");
+	// gliff-proto 0.5: Locks (variant 17), the host's own end (error 257), and the offer fields.
+	encodes(gliff::locks(false, true), "821182f4f5", "Locks");
+	encodes(gliff::locks(true, false), "821182f5f4", "Locks, caps");
+	encodes(gliff::hello("k", 3840, 2160, { gliff::CHROMA_DUAL420, gliff::CHROMA_SINGLE420 }, gliff::ourFeatures()),
+	        "82008301616b858101190f0019087082010281" "6a6c6f636b2d7374617465", "Hello lists lock-state");
 	encodes(gliff::ping(7), "820b8107", "Ping (ClientMsg 11)");
 	offered_file_tests();
 	clipboard_paste_tests();
@@ -766,6 +801,30 @@ int main()
 		           m.outputs[0].width == 1920 && m.outputs[0].height == 1080 && m.outputs[0].scaleMilli == 1000,
 		       "HelloAck fields");
 		expect(r.p == r.end, "HelloAck read to the end");
+		expect(m.features.empty(), "HelloAck without features");
+	}
+	{
+		// The same with "lock-state" listed, and a server that lists too many (the rest are ignored).
+		const std::string b = unhex("8200840182f5616f8184616f1907801904381903e881" "6a6c6f636b2d7374617465");
+		cbor::Reader r(b.data(), b.size());
+		int64_t n = 0;
+		gliff::HelloAck m;
+		expect(gliff::open(r, n) == gliff::S_HELLO_ACK && gliff::decode(r, n, m) && r.p == r.end &&
+		           m.features == std::vector<std::string>{ gliff::FEATURE_LOCK_STATE },
+		       "HelloAck features");
+		std::string many = unhex("8200840182f5616f8184616f1907801904381903e8");
+		cbor::array(many, 100);
+		for (int i = 0; i < 100; i++)
+			cbor::text(many, i == 99 ? std::string(500, 'x') : "f" + std::to_string(i));
+		cbor::Reader r2(many.data(), many.size());
+		gliff::HelloAck m2;
+		expect(gliff::open(r2, n) == gliff::S_HELLO_ACK && gliff::decode(r2, n, m2) && r2.p == r2.end &&
+		           m2.features.size() == gliff::MAX_FEATURES,
+		       "HelloAck: too many features are ignored");
+		const std::string hostile = unhex("8200840182f5616f8184616f1907801904381903e89bffffffffffffffff");
+		cbor::Reader r3(hostile.data(), hostile.size());
+		gliff::HelloAck m3;
+		expect(gliff::open(r3, n) < 0 || !gliff::decode(r3, n, m3), "HelloAck: an impossible feature count is refused");
 	}
 	{
 		const std::string b = unhex("82018b0101001907801904381903e840f6190780190438183c");
@@ -796,6 +855,30 @@ int main()
 		gliff::Error m;
 		expect(gliff::open(r, n) == gliff::S_ERROR && gliff::decode(r, n, m), "Error decodes");
 		expect(m.code == 1 && m.message == "m" && m.version == 1 && gliff::incompatible(m.code), "Error fields");
+	}
+	{
+		// ServerMsg::error(ERROR_ENDED_BY_HOST, "m"): 257 is the host's own end, not an incompatibility.
+		const std::string b = unhex("820983190101616d01");
+		cbor::Reader r(b.data(), b.size());
+		int64_t n = 0;
+		gliff::Error m;
+		expect(gliff::open(r, n) == gliff::S_ERROR && gliff::decode(r, n, m) && m.code == gliff::ERROR_ENDED_BY_HOST &&
+		           m.message == "m" && !gliff::incompatible(m.code),
+		       "Error 257");
+	}
+	{
+		// A server's offer with the 4th element (seen_server, which servers leave out) or without.
+		for (const char* hex : { "8205830782617461688183616101f4", "8205840782617461688183616101f4f6",
+		                         "8205840782617461688183616101f403" })
+		{
+			const std::string o = unhex(hex);
+			cbor::Reader r(o.data(), o.size());
+			int64_t n = 0;
+			gliff::ClipOffer off;
+			expect(gliff::open(r, n) == gliff::S_CLIP_OFFER && gliff::decode(r, n, off) && r.p == r.end &&
+			           off.serial == 7 && off.files.size() == 1,
+			       hex);
+		}
 	}
 	{
 		// A newer server: StreamConfig with one more field (a map) and an unknown pipeline value.

@@ -578,7 +578,7 @@ void Clipboard::finishLocalOffer(const std::string& uriList)
 	m_offeredMimes = forwardable_mimes(m_localMimes);
 	m_localSerial++;
 	m_localOffered = !m_offeredMimes.empty() || !m_localFiles.empty();
-	m_send(clipboardOffer(m_localSerial, m_offeredMimes, m_localFiles), {});
+	m_send(clipboardOffer(m_localSerial, m_offeredMimes, m_localFiles, m_seenServer), {});
 	m_offeredAt = oma::now_ms();
 	oma::log("clipboard: offered the local selection (%zu types, %zu files, serial %u)", m_offeredMimes.size(),
 	         m_localFiles.size(), m_localSerial);
@@ -608,7 +608,7 @@ void Clipboard::withdraw()
 	m_localOffered = false;
 	m_offeredMimes.clear();
 	clearOffered();
-	m_send(clipboardOffer(m_localSerial, {}, {}), {});
+	m_send(clipboardOffer(m_localSerial, {}, {}, m_seenServer), {});
 	m_offeredAt = oma::now_ms();
 	oma::log("clipboard: withdrew the local selection (serial %u)", m_localSerial);
 }
@@ -618,12 +618,16 @@ void Clipboard::onOffer(const ClipOffer& offer)
 	const uint64_t now = oma::now_ms();
 	const bool first = !m_serverOffered;
 	m_serverOffered = true;
+	// Every server offer counts as seen, whatever is done with it (Gliff's client does the same).
+	m_seenServer = offer.serial;
 	// Decided by this offer, whichever way: it never blocks a later one.
 	const bool waited = m_remoteWaited;
 	m_remoteWaited = false;
 	// An offer that crossed ours: the server sent it before it took ours, which then replaced
-	// that selection on the remote. Ours is what both sides hold.
-	if (offer_crossed_ours(m_localOffered || m_uriFd >= 0, m_offeredAt, now))
+	// that selection on the remote. Ours is what both sides hold. A server that checks seen_server
+	// (m_serverDropsCrossed) drops ours instead, so the remote's offer is taken, below: the host's
+	// copy wins when both copy at once, as in Gliff's own client.
+	if (!m_serverDropsCrossed && offer_crossed_ours(m_localOffered || m_uriFd >= 0, m_offeredAt, now))
 	{
 		oma::log("clipboard: the remote's offer (serial %u) crossed ours; ours stands", offer.serial);
 		return;
