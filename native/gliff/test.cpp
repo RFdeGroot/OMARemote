@@ -825,6 +825,13 @@ int main()
 		cbor::Reader r3(hostile.data(), hostile.size());
 		gliff::HelloAck m3;
 		expect(gliff::open(r3, n) < 0 || !gliff::decode(r3, n, m3), "HelloAck: an impossible feature count is refused");
+		// A feature that is not a name (a later server's richer entry) is skipped, the rest still read.
+		const std::string mixed = unhex("8200840182f5616f8184616f1907801904381903e882" "a1616101" "6a6c6f636b2d7374617465");
+		cbor::Reader r4(mixed.data(), mixed.size());
+		gliff::HelloAck m4;
+		expect(gliff::open(r4, n) == gliff::S_HELLO_ACK && gliff::decode(r4, n, m4) && r4.p == r4.end &&
+		           m4.features == std::vector<std::string>{ gliff::FEATURE_LOCK_STATE },
+		       "HelloAck: a feature that is not text is skipped");
 	}
 	{
 		const std::string b = unhex("82018b0101001907801904381903e840f6190780190438183c");

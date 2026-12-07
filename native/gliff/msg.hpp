@@ -358,7 +358,7 @@ inline bool decode(cbor::Reader& r, int64_t n, HelloAck& m)
 	const int64_t features = r.array();
 	for (int64_t i = 0; i < features && !r.bad; i++)
 	{
-		if (m.features.size() >= MAX_FEATURES)
+		if (m.features.size() >= MAX_FEATURES || (r.peek() >> 5) != 3) // the rest, or not a name: skipped
 		{
 			r.skip();
 			continue;

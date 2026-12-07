@@ -985,7 +985,12 @@ static bool handle_message(const uint8_t* body, uint32_t bodyLen, const uint8_t*
 				g.endedByHost = true;
 				g.failure = "Disconnected by the host";
 				if (!m.message.empty())
-					g.failure += ": " + m.message.substr(0, 200);
+				{
+					size_t cut = std::min<size_t>(m.message.size(), 200);
+					while (cut < m.message.size() && cut > 0 && (uint8_t(m.message[cut]) & 0xC0) == 0x80)
+						cut--; // not inside a UTF-8 character
+					g.failure += ": " + m.message.substr(0, cut);
+				}
 				return false;
 			}
 			if (gliff::incompatible(m.code) || !g.connected)

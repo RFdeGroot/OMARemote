@@ -215,6 +215,10 @@ width, height, picture = int(sys.argv[1]), int(sys.argv[2]), open(sys.argv[3], "
 import os
 send(0, [1, [False, "DP-1"], [["DP-1", width, height, 1000]], json.loads(os.environ.get("FAKE_FEATURES", "[]"))])
 send(1, [1, 2, None, width, height, 1000, b"", None, width, height, 60])
+# FAKE_ERROR_FIRST: the host ends the session before the first picture.
+if os.environ.get("FAKE_ERROR_FIRST"):
+    send(9, [257, os.environ.get("FAKE_ERROR_TEXT", ""), None])
+    sys.exit(1)
 send(2, [1, 0, True, [[0, 0, width, height]], len(picture), 0], picture)
 # FAKE_ERROR: the code the host ends the session with (a message of 257 is "ended by the host").
 if os.environ.get("FAKE_ERROR"):
@@ -388,6 +392,15 @@ class Decoder(unittest.TestCase):
         self.assertNotIn("connection failed", log)
         self.assertEqual(rc, 0, log)
         self.assertIsNone(session.describe_exit(rc, log, "gliff"))
+
+    def test_the_host_ending_it_before_the_first_picture_says_why(self):
+        """257 before any picture: still not retried, but a failure the tab shows, with the host's words."""
+        p = self.run_session((64, 40), "64x40", env={"FAKE_ERROR_FIRST": "1", "FAKE_ERROR_TEXT": "é" * 150})
+        rc = p.wait(15)
+        log = p.stdout.read()
+        self.assertNotIn("reconnecting", log)
+        self.assertNotEqual(rc, 0, log)
+        self.assertIn("Disconnected by the host: " + "é" * 100, session.describe_exit(rc, log, "gliff") or "")
 
     def test_another_error_after_the_picture_is_still_retried(self):
         """256 (setup failed) is no end: the connection is tried again, as before 257 existed."""

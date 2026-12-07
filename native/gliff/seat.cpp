@@ -231,7 +231,7 @@ bool Seat::lockState(bool& caps, bool& num)
 		const bool isNum = name.size() > 9 && name.compare(name.size() - 9, 9, "::numlock") == 0;
 		if (!isCaps && !isNum)
 			continue;
-		const int fd = open((dir + "/" + name + "/brightness").c_str(), O_RDONLY | O_CLOEXEC);
+		const int fd = open((dir + "/" + name + "/brightness").c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK); // never waits on what is not a sysfs file
 		if (fd < 0)
 			continue;
 		char buf[16] = {};

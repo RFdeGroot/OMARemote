@@ -41,7 +41,8 @@ class Seat
 
 	// ---- Caps Lock and Num Lock
 	// Whether any keyboard here has its Caps Lock or Num Lock on. False when no keyboard has such
-	// LEDs (nothing known: nothing is sent).
+	// LEDs (nothing known: nothing is sent). A lock whose LED no keyboard has reads as off: the
+	// state the remote's virtual keyboard starts in, so sending it changes nothing there.
 	//
 	// Not from our own wl_keyboard: this process has no window, so the compositor never gives it the
 	// keyboard focus, and wl_keyboard.modifiers (the locked mods) only comes with a focus. The
