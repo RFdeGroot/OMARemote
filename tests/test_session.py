@@ -577,14 +577,39 @@ class CanonicalHost(unittest.TestCase):
         conn = {"id": "x", "domain": "", "host": "dc01", "port": 3389}
         search = ["corp.lan"]
         self.assertIsNone(session.kerberos_realm(conn, search))
-        got = session.launch_conn(conn, search, self.answer("dc01.acme.lan"))
+        got, found = session.launch_conn(conn, search, self.answer("dc01.acme.lan"))
+        self.assertTrue(found)
         self.assertEqual(got["host"], "dc01.acme.lan")
         self.assertEqual(conn["host"], "dc01")
         self.assertEqual(session.kerberos_realm(got, search), "ACME.LAN")
         self.assertEqual(session.kerberos_candidates(got, search), ["ACME.LAN"])
         self.assertEqual(session.kerberos_domain(dict(got, domain="acme"), search), "acme.lan")
-        same = session.launch_conn(conn, search, self.answer("srv7.acme.lan"))
+        same, found = session.launch_conn(conn, search, self.answer("srv7.acme.lan"))
         self.assertEqual(same["host"], "dc01")
+        self.assertFalse(found)
+        dotted, found = session.launch_conn(dict(conn, host="dc01.acme.lan"), search, self.answer("x"))
+        self.assertEqual(dotted["host"], "dc01.acme.lan")
+        self.assertTrue(found)
+
+    def test_a_parent_domain_still_maps_for_a_host_in_a_child_domain(self):
+        search = ["acme.lan", "corp.acme.lan"]
+        saved = {"id": "x", "domain": "acme", "host": "dc01", "port": 3389}
+        got, _ = session.launch_conn(saved, search, self.answer("dc01.corp.acme.lan"))
+        self.assertEqual(got["domain"], "acme.lan")
+        self.assertEqual(session.kerberos_realm(got, search), "ACME.LAN")
+        # Typed in the prompt instead: the host's realm first, then the search list's.
+        typed = dict(saved, domain="")
+        got, _ = session.launch_conn(typed, search, self.answer("dc01.corp.acme.lan"))
+        env = {}
+        session.set_krb_realms(env, got, search, typed)
+        self.assertEqual(env["OMAREMOTE_KRB_REALMS"], "CORP.ACME.LAN ACME.LAN")
+
+    def test_odd_names_are_refused_and_case_is_ignored(self):
+        self.assertEqual(session.canonical_host("DC01", None, self.answer("dc01.acme.lan..")), "dc01.acme.lan")
+        for name in ("dc01." + "a" * 250 + ".lan", "dc01..acme.lan", "dc01.acme_x.lan", "dc01.ac%me.lan"):
+            self.assertIsNone(session.canonical_host("dc01", None, self.answer(name)), name)
+        for host in ("dc@01", "dc%01", "dc_01"):
+            self.assertIsNone(session.canonical_host(host, None, self.answer(host + ".acme.lan")), host)
 
 
 class SearchList(unittest.TestCase):

@@ -4346,13 +4346,14 @@ def bare_host(conn):
     return True
 
 
-CANONICAL_TIMEOUT = 2.0
+CANONICAL_TIMEOUT = 3.0  # a cold resolver or a VPN just up; names in /etc/hosts answer at once
 
 
 def canonical_host(host, port=3389, resolve=socket.getaddrinfo, timeout=CANONICAL_TIMEOUT):
     """The full name the system resolver gives a bare host name ("dc01" -> "dc01.acme.lan"), else None.
     Accepted only as <host>.<suffix> (a CNAME to another name is refused), lower-cased; the lookup is
-    given `timeout` seconds in a daemon thread, and any error or a slow answer means None."""
+    given `timeout` seconds in a daemon thread, and any error or a slow answer means None.
+    An /etc/hosts line with the bare name first ("10.0.0.5 dc01 dc01.acme.lan") gives "dc01": None."""
     host = (host or "").strip()
     if not bare_host({"host": host}) or not HOST_RE.match(host):
         return None
@@ -4379,12 +4380,16 @@ def canonical_host(host, port=3389, resolve=socket.getaddrinfo, timeout=CANONICA
 def launch_conn(conn, search, resolve=socket.getaddrinfo, timeout=CANONICAL_TIMEOUT):
     """The connection an RDP launch uses: a bare host name replaced by its full name when the system
     resolver knows it, so realm, KDCs, the service ticket and the certificate name all follow it as
-    for a connection saved with the full name. The saved connection is not touched."""
-    if bare_host(conn):
-        full = canonical_host(conn.get("host"), None, resolve, timeout)  # the port plays no part in a name
-        if full:
-            conn = dict(conn, host=full)
-    return conn
+    for a connection saved with the full name. A saved NetBIOS domain is mapped first, from the bare
+    name and the search list: the user's domain may be a parent of the host's ("acme" for
+    dc01.corp.acme.lan). Returns (conn, found): found False when a bare name got no full name. The
+    saved connection is not touched."""
+    if not bare_host(conn):
+        return conn, True
+    full = canonical_host(conn.get("host"), None, resolve, timeout)  # the port plays no part in a name
+    if not full:
+        return conn, False
+    return dict(conn, host=full, domain=kerberos_domain(conn, search)), True
 
 
 def kerberos_realm(conn, resolv_conf=None):
@@ -4417,12 +4422,15 @@ def kerberos_candidates(conn, resolv_conf=None):
     return out[:SEARCH_MAX]
 
 
-def set_krb_realms(env, conn, search=None):
+def set_krb_realms(env, conn, search=None, saved=None):
     """For a domain typed in the sign-in prompt (native/rdp/realm.hpp maps it like kerberos_domain):
     the candidates in the session program's environment, never on its command line, and never one
-    inherited from the caller."""
+    inherited from the caller. saved: the connection as saved, when the launch resolved its bare host
+    name: its search-list candidates follow the host's own realm (a parent domain typed)."""
     env.pop("OMAREMOTE_KRB_REALMS", None)
     candidates = kerberos_candidates(conn, search)
+    if saved is not None and saved is not conn:
+        candidates = (candidates + [c for c in kerberos_candidates(saved, search) if c not in candidates])[:SEARCH_MAX]
     if candidates:
         env["OMAREMOTE_KRB_REALMS"] = " ".join(candidates)
 
@@ -4793,8 +4801,9 @@ def supervise(conn, sid, tab=None):
     write_session(state)
     krb_env = {}
     search = search_domains()  # read once: a DHCP renewal mid-launch must not split the realm
+    saved_conn, full_name_found = conn, True
     if protocol == "rdp":
-        conn = launch_conn(conn, search)  # state keeps the host as saved; the launch uses the full name
+        conn, full_name_found = launch_conn(conn, search)  # state keeps the host as saved
         try:
             krb_env = kerberos_env(conn, resolv_conf=search)
         except Exception:  # discovery is an optimisation; FreeRDP still works without it
@@ -4828,7 +4837,7 @@ def supervise(conn, sid, tab=None):
     env = dict(os.environ, SDL_APP_ID=SESSION_APP_ID, WLOG_LEVEL=os.environ.get("WLOG_LEVEL", "INFO"),
                **krb_env)
     if protocol == "rdp":
-        set_krb_realms(env, conn, search)
+        set_krb_realms(env, conn, search, saved_conn)
     # The stage markers below are DEBUG lines; raise only their tags, not the whole log.
     env.setdefault("WLOG_FILTER", "com.freerdp.core.nego:DEBUG,com.freerdp.core.auth:DEBUG,com.winpr.negotiate:DEBUG")
     state["stage"] = "Connecting"
@@ -4886,6 +4895,8 @@ def supervise(conn, sid, tab=None):
     with os.fdopen(fd, "w", encoding="utf-8") as log:
         if krb_env:
             log.write(f"[omaremote] Kerberos: {krb_env['KRB5_CONFIG'].split(':')[0]}\n")
+        if not full_name_found:
+            log.write("[omaremote] Kerberos: the host's full name was not found; signing in may be slow\n")
         tail = copy_log(proc.stdout, log, on_line)
     code = proc.wait()
     stopped = os.path.join(SESSIONS_DIR, sid + ".stop")
