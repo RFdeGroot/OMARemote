@@ -212,6 +212,14 @@ an audit after two sync findings in a row found six more), and add the class her
   read took; the theme files now load in the background, text over 64 K characters is not parsed,
   and a window that waits for them (or for `place`) shows after a timeout in any case. Omarchy's own
   Commons.Color reads the same files whole in our process: that bound belongs upstream. (0.9.16)
+- **A document others build on is held to the same rules as the code.** The new backend contract
+  told front ends to pass the sync confirmations as flags, which put system and group names on a
+  command line; the app itself used the environment. Docs that say how to call us are checked
+  against the checklist like code. (0.11.1)
+- **A name the network gives us decides nothing the user's own name did not imply.** A bare host is
+  replaced by its full name only as `<that name>.<a domain>`, never by a CNAME elsewhere; a typed
+  domain maps only to a realm whose first label it is. And what is added never replaces what the
+  saved values already matched (a child-domain host kept its parent domain). (0.11.1)
 
 ## Then
 
