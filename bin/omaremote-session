@@ -4346,6 +4346,47 @@ def bare_host(conn):
     return True
 
 
+CANONICAL_TIMEOUT = 2.0
+
+
+def canonical_host(host, port=3389, resolve=socket.getaddrinfo, timeout=CANONICAL_TIMEOUT):
+    """The full name the system resolver gives a bare host name ("dc01" -> "dc01.acme.lan"), else None.
+    Accepted only as <host>.<suffix> (a CNAME to another name is refused), lower-cased; the lookup is
+    given `timeout` seconds in a daemon thread, and any error or a slow answer means None."""
+    host = (host or "").strip()
+    if not bare_host({"host": host}) or not HOST_RE.match(host):
+        return None
+    box = []
+
+    def look():
+        try:
+            box.append(resolve(host, port, type=socket.SOCK_STREAM, flags=socket.AI_CANONNAME))
+        except Exception:
+            pass
+    t = threading.Thread(target=look, daemon=True)
+    t.start()
+    t.join(timeout)
+    try:
+        name = str(box[0][0][3]).strip().rstrip(".").lower()
+    except (IndexError, TypeError, ValueError):
+        return None
+    if (len(name) > 253 or not name.startswith(host.lower() + ".") or len(name) == len(host) + 1
+            or not re.fullmatch(r"[a-z0-9.-]+", name) or ".." in name):
+        return None
+    return name
+
+
+def launch_conn(conn, search, resolve=socket.getaddrinfo, timeout=CANONICAL_TIMEOUT):
+    """The connection an RDP launch uses: a bare host name replaced by its full name when the system
+    resolver knows it, so realm, KDCs, the service ticket and the certificate name all follow it as
+    for a connection saved with the full name. The saved connection is not touched."""
+    if bare_host(conn):
+        full = canonical_host(conn.get("host"), None, resolve, timeout)  # the port plays no part in a name
+        if full:
+            conn = dict(conn, host=full)
+    return conn
+
+
 def kerberos_realm(conn, resolv_conf=None):
     """The realm Kerberos will use: a dotted domain, else the host's DNS suffix; for a bare host name
     the search domain whose first label is the (NetBIOS) domain. None for IPs and when nothing matches."""
@@ -4753,6 +4794,7 @@ def supervise(conn, sid, tab=None):
     krb_env = {}
     search = search_domains()  # read once: a DHCP renewal mid-launch must not split the realm
     if protocol == "rdp":
+        conn = launch_conn(conn, search)  # state keeps the host as saved; the launch uses the full name
         try:
             krb_env = kerberos_env(conn, resolv_conf=search)
         except Exception:  # discovery is an optimisation; FreeRDP still works without it

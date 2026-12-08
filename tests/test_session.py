@@ -543,6 +543,50 @@ class PromptDomain(unittest.TestCase):
         self.assertEqual(session.kerberos_domain(dict(conn, domain="ACME")), session.kerberos_realm(conn).lower())
 
 
+class CanonicalHost(unittest.TestCase):
+    @staticmethod
+    def answer(name):
+        return lambda host, port, **kw: [(2, 1, 6, name, ("10.0.0.5", port))]
+
+    def test_a_bare_name_resolving_to_name_dot_suffix(self):
+        self.assertEqual(session.canonical_host("dc01", 3389, self.answer("DC01.Acme.LAN.")), "dc01.acme.lan")
+
+    def test_a_cname_to_another_name_is_refused(self):
+        for name in ("srv7.acme.lan", "dc01", "dc01.", "dc011.acme.lan", "dc01.ac me", ""):
+            self.assertIsNone(session.canonical_host("dc01", 3389, self.answer(name)), name)
+
+    def test_an_error_gives_none(self):
+        def boom(*a, **k):
+            raise OSError("no")
+        self.assertIsNone(session.canonical_host("dc01", 3389, boom))
+
+    def test_a_slow_resolver_times_out(self):
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        t = time.time()
+        self.assertIsNone(session.canonical_host("dc01", 3389, lambda *a, **k: gate.wait(10), timeout=0.2))
+        self.assertLess(time.time() - t, 2)
+
+    def test_other_hosts_are_never_looked_up(self):
+        def fail(*a, **k):
+            raise AssertionError("looked up")
+        for host in ("", "1234", "10.0.0.5", "fe80::1", "dc01.acme.lan"):
+            self.assertIsNone(session.canonical_host(host, 3389, fail), host)
+
+    def test_the_launch_uses_the_full_name_for_realm_and_candidates(self):
+        conn = {"id": "x", "domain": "", "host": "dc01", "port": 3389}
+        search = ["corp.lan"]
+        self.assertIsNone(session.kerberos_realm(conn, search))
+        got = session.launch_conn(conn, search, self.answer("dc01.acme.lan"))
+        self.assertEqual(got["host"], "dc01.acme.lan")
+        self.assertEqual(conn["host"], "dc01")
+        self.assertEqual(session.kerberos_realm(got, search), "ACME.LAN")
+        self.assertEqual(session.kerberos_candidates(got, search), ["ACME.LAN"])
+        self.assertEqual(session.kerberos_domain(dict(got, domain="acme"), search), "acme.lan")
+        same = session.launch_conn(conn, search, self.answer("srv7.acme.lan"))
+        self.assertEqual(same["host"], "dc01")
+
+
 class SearchList(unittest.TestCase):
     def conf(self, text):
         d = tempfile.mkdtemp()

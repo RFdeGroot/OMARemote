@@ -31,7 +31,7 @@ Sections, in order (`# ------- <name>` lines):
 | arguments | `build_args` (FreeRDP), `build_vnc_config`, `build_ssh_command` (and `build_ssh_config`: the terminal's font size and, from Ghostty's config via `ghostty_settings`, `terminal_scroll`, `terminal_scrollback` and `terminal_ligatures`), `build_gliff_command`, `gateway_element`, `check_host`, `check_lines` |
 | ssh keys and ~/.ssh/omaremote.conf | `ssh-keys`, the opt-in ssh config block |
 | import from other clients | `parse_rdp`, `parse_remmina`, `parse_1remote`, `parse_ssh_config`, `scan_foreign` (status per entry: new, here, trashed, twice, invalid), `import_foreign` (adds only); bounds `IMPORT_MAX_*`, `_Problems` |
-| kerberos | private krb5.conf, SRV lookup (Gio.Resolver) |
+| kerberos | private krb5.conf, SRV lookup (Gio.Resolver); `canonical_host`/`launch_conn`: an RDP launch with a bare host name uses the full name the system resolver gives (2 s, `<host>.<suffix>` only), the saved connection and session record keep the saved name |
 | session state | the runtime state files, `list_sessions` (newest `SESSIONS_MAX`, own ordinary log only) |
 | supervisor | `main()`: the command switch (`if cmd == "…"`), launching and watching a session |
 
