@@ -12,6 +12,8 @@
 #include <rfb/rfbclient.h>
 
 #include <netinet/in.h>
+// linux/tcp.h, not netinet/tcp.h: older glibc's tcp_info lacks tcpi_bytes_received. The two clash
+// (struct tcphdr): never include netinet/tcp.h here as well.
 #include <linux/tcp.h>
 #include <poll.h>
 

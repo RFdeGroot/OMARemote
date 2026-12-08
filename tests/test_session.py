@@ -559,9 +559,34 @@ class SearchList(unittest.TestCase):
         self.assertEqual(session.kerberos_domain(conn, rc), "acme.lan")
         self.assertEqual(session.kerberos_candidates(conn, rc), ["ACME.LAN", "CORP.LAN"])
 
-    def test_first_match_in_file_order_and_legacy_domain_line(self):
-        rc = self.conf("domain acme.example\nsearch acme.lan\n")
-        self.assertEqual(session.kerberos_realm({"domain": "acme", "host": "dc01"}, rc), "ACME.EXAMPLE")
+    def test_the_last_search_or_domain_line_wins_as_in_glibc(self):
+        rc = self.conf("domain acme.example\nsearch acme.lan corp.lan\n")
+        self.assertEqual(session.search_domains(rc), ["acme.lan", "corp.lan"])
+        self.assertEqual(session.kerberos_realm({"domain": "acme", "host": "dc01"}, rc), "ACME.LAN")
+        rc = self.conf("search acme.lan\ndomain acme.example other.lan\n")
+        self.assertEqual(session.search_domains(rc), ["acme.example"])
+
+    def test_a_huge_file_is_read_bounded(self):
+        rc = self.conf("search " + " ".join("d%d.lan" % i for i in range(40000)) + "\n")
+        self.assertLessEqual(len(session.search_domains(rc)), session.SEARCH_MAX)
+
+    def test_a_list_read_once_is_used_as_it_is(self):
+        conn = {"domain": "acme", "host": "dc01"}
+        self.assertEqual(session.kerberos_realm(conn, ["corp.lan", "acme.lan"]), "ACME.LAN")
+        self.assertEqual(session.kerberos_candidates(conn, ["corp.lan", "acme.lan"]), ["ACME.LAN", "CORP.LAN"])
+
+    def test_bare_hosts(self):
+        for host in ("dc01", "cafe"):
+            self.assertTrue(session.bare_host({"host": host}), host)
+        for host in ("", "1234", "10.0.0.5", "fe80::1", "dc01.acme.lan"):
+            self.assertFalse(session.bare_host({"host": host}), host)
+
+    def test_the_realms_go_in_the_environment_and_a_stale_one_goes(self):
+        env = {"OMAREMOTE_KRB_REALMS": "OLD.LAN"}
+        session.set_krb_realms(env, {"domain": "", "host": "10.0.0.5"}, [])
+        self.assertNotIn("OMAREMOTE_KRB_REALMS", env)
+        session.set_krb_realms(env, {"domain": "acme", "host": "dc01"}, ["corp.lan", "acme.lan"])
+        self.assertEqual(env["OMAREMOTE_KRB_REALMS"], "ACME.LAN CORP.LAN")
 
     def test_bare_host_without_a_match(self):
         rc = self.conf("search corp.lan\n")

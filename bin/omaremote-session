@@ -4312,21 +4312,29 @@ SEARCH_MAX = 8
 
 
 def search_domains(path=None):
-    """The DNS search list (the search and legacy domain lines of resolv.conf), in file order, plain
-    host-name entries with a dot only, at most SEARCH_MAX. A local read; nothing is resolved."""
-    found = []
+    """The DNS search list as glibc uses it: the last search or (legacy) domain line of resolv.conf,
+    a domain line's first name only; plain host-name entries with a dot, at most SEARCH_MAX. A local,
+    bounded read; nothing is resolved. Given a list (read once by the caller), that list.
+    It comes from DHCP like the resolver's own: a bare host name is resolved through it too."""
+    if isinstance(path, list):
+        return path[:SEARCH_MAX]
     try:
         with open(path or RESOLV_CONF, encoding="utf-8", errors="replace") as f:
-            lines = f.read().splitlines()
+            lines = f.read(64 << 10).splitlines()
     except OSError:
-        return found
+        return []
+    names = []
     for line in lines:
         parts = line.split("#")[0].split(";")[0].split()
-        if len(parts) > 1 and parts[0] in ("search", "domain"):
-            for name in parts[1:]:
-                name = name.strip(".")
-                if "." in name and HOST_RE.match(name) and re.fullmatch(r"[A-Za-z0-9.-]+", name) and name not in found:
-                    found.append(name)
+        if len(parts) > 1 and parts[0] == "search":
+            names = parts[1:]
+        elif len(parts) > 1 and parts[0] == "domain":
+            names = parts[1:2]
+    found = []
+    for name in names:
+        name = name.strip(".")
+        if "." in name and HOST_RE.match(name) and re.fullmatch(r"[A-Za-z0-9.-]+", name) and name not in found:
+            found.append(name)
     return found[:SEARCH_MAX]
 
 
@@ -4366,6 +4374,16 @@ def kerberos_candidates(conn, resolv_conf=None):
     if bare_host(conn):
         out += [n.upper() for n in search_domains(resolv_conf) if n.upper() not in out]
     return out[:SEARCH_MAX]
+
+
+def set_krb_realms(env, conn, search=None):
+    """For a domain typed in the sign-in prompt (native/rdp/realm.hpp maps it like kerberos_domain):
+    the candidates in the session program's environment, never on its command line, and never one
+    inherited from the caller."""
+    env.pop("OMAREMOTE_KRB_REALMS", None)
+    candidates = kerberos_candidates(conn, search)
+    if candidates:
+        env["OMAREMOTE_KRB_REALMS"] = " ".join(candidates)
 
 
 def srv_records(name):
@@ -4733,12 +4751,13 @@ def supervise(conn, sid, tab=None):
         state["stage"] = "Connecting"
     write_session(state)
     krb_env = {}
+    search = search_domains()  # read once: a DHCP renewal mid-launch must not split the realm
     if protocol == "rdp":
         try:
-            krb_env = kerberos_env(conn)
+            krb_env = kerberos_env(conn, resolv_conf=search)
         except Exception:  # discovery is an optimisation; FreeRDP still works without it
             pass
-        conn = dict(conn, domain=kerberos_domain(conn))
+        conn = dict(conn, domain=kerberos_domain(conn, search))
     password = None
     if conn.get("savePassword") and conn.get("secretId"):
         password = secret_get(conn["secretId"], conn.get("secretKind", "connection"))
@@ -4767,10 +4786,7 @@ def supervise(conn, sid, tab=None):
     env = dict(os.environ, SDL_APP_ID=SESSION_APP_ID, WLOG_LEVEL=os.environ.get("WLOG_LEVEL", "INFO"),
                **krb_env)
     if protocol == "rdp":
-        # For a domain typed in the sign-in prompt (native/rdp/realm.hpp maps it like kerberos_domain)
-        candidates = kerberos_candidates(conn)
-        if candidates:
-            env["OMAREMOTE_KRB_REALMS"] = " ".join(candidates)
+        set_krb_realms(env, conn, search)
     # The stage markers below are DEBUG lines; raise only their tags, not the whole log.
     env.setdefault("WLOG_FILTER", "com.freerdp.core.nego:DEBUG,com.freerdp.core.auth:DEBUG,com.winpr.negotiate:DEBUG")
     state["stage"] = "Connecting"

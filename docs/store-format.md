@@ -109,9 +109,9 @@ place (`write_json_atomic`). `<system>` is `ui.sync.system`, else the host name,
 - Per connection and group, the newer `modified` wins; the winner's local keys stay this system's own.
 - A change dated more than a day ahead is not taken in (`SYNC_SKEW_MS`).
 - A deletion newer than the connection moves it to the trash (`from`: the system). Many deletions
-  from one system at once wait for the user (`--allow-deletions`).
+  from one system at once wait for the user (then allowed through `OMAREMOTE_ALLOW_DELETIONS`, see backend-contract.md).
 - A changed address (`ADDRESS_KEYS`: host, port, gateway, kdc) on a connection that signs in here with
-  a saved password or a credential set waits for the user (`--allow-address`). So does a change that
+  a saved password or a credential set waits for the user (then `OMAREMOTE_ALLOW_ADDRESS`). So does a change that
   switches on sharing (`SHARING_KEYS`: home folder, microphone, clipboard).
 - Files over the size and count limits are refused whole.
 

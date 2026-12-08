@@ -14,7 +14,7 @@ formats: [store-format.md](store-format.md). The bar plugin's own contract:
   counts. Only watching a file for changes is fine.
 - **Nothing private on a command line.** No connection name, host, user, realm or error text on any
   argv: other accounts can read /proc/<pid>/cmdline. Pass ids; private data goes on stdin or in the
-  environment (as `secret set`, `OMAREMOTE_IMPORT_SOURCES`, `OMAREMOTE_KRB_REALMS` do).
+  environment (as `secret set`, `OMAREMOTE_IMPORT_SOURCES`, `OMAREMOTE_ALLOW_DELETIONS` do).
   tests/test_session.py `NothingPrivateInArgv` guards it.
 - **Answers are bounded.** A front end reads what a command prints up to its limit (`ANSWER_LIMITS`,
   `run_bounded`) and treats anything else as no answer.
@@ -35,14 +35,14 @@ top of bin/omaremote-session lists every argument.
 | `paths` | `{runtime, changes, connections}`: where the front end watches. |
 | `read connections` | `{exists, data}` or `{error, broken, copied}`: the store as saved, bounded. |
 | `read favourites` / `read last-connected` / `read log <session>` | Bounded reads of the other files. |
-| `launch <id> [--tab WxH@scale]` | Starts a session; `--tab`: drawn by the front end's view (below). Runs as the session's supervisor. |
+| `launch <id> [--tab WxH@scale]` | Starts a session (by id only: a name would be on the command line); `--tab`: drawn by the front end's view (below). Runs as the session's supervisor. |
 | `list` | The running and recent sessions (below). |
 | `stop <session>` / `forget <session>` | Disconnect; drop a finished one from the list. |
 | `view <session> tab\|window [pid]` | Where a session is shown now. |
 | `args <id>` | The FreeRDP arguments, password redacted (for the log view). |
 | `secret set\|clear\|has [credential\|gateway] <id>` | Keyring passwords; `set` reads stdin. |
 | `export <path>` / `import <path>` | A manual export; import prints the merge report. |
-| `sync [--allow-deletions …] [--allow-address …]` | One sync round: `{data, report, purged, system, folder}`. The front end applies `data` and shows `report` (`pendingDeletions` / `pendingAddress` wait for the user, then run again with the allow lists). |
+| `sync` | One sync round: `{data, report, purged, system, folder}`. The front end applies `data` and shows `report`. `pendingDeletions` / `pendingAddress` wait for the user; then run `sync` again with what the user allowed in the environment, as JSON lists: `OMAREMOTE_ALLOW_DELETIONS` (system names) and `OMAREMOTE_ALLOW_ADDRESS` (connection ids, `group:<name>`). The `--allow-*` flags exist for tests only: never put these names on a command line. |
 | `system-name` | This system's name in the sync folder. |
 | `watch-folder <dir>` | Long-running: a line per `*.omaremote.json` that arrives or changes. |
 | `import-sources` / `import-scan` / `import-foreign` | Import from other clients (Remmina, ~/.ssh/config, …); sources through `OMAREMOTE_IMPORT_SOURCES`. |

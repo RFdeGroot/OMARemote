@@ -57,12 +57,25 @@ inline std::string map_domain(const std::string& domain, const std::string& real
 
 // The user field too: "ACME\user" with no domain typed splits into domain and user, "user@ACME"
 // becomes "user@acme.lan". Leaves both alone when nothing matches the realm.
+// Spaces typed or pasted around a name: dropped, or the name would not match and sign in with NTLM.
+inline std::string trimmed(const std::string& s)
+{
+	const auto first = s.find_first_not_of(" \t");
+	if (first == std::string::npos)
+		return {};
+	return s.substr(first, s.find_last_not_of(" \t") - first + 1);
+}
+
 inline void map_credentials(std::string& user, std::string& domain, const std::string& realms)
 {
+	user = trimmed(user);
+	domain = trimmed(domain);
 	if (domain.empty())
 	{
 		const auto slash = user.find('\\');
-		if (slash != std::string::npos && slash > 0 && slash + 1 < user.size() && user.find('\\', slash + 1) == std::string::npos)
+		// "ACME\me@other" is no plain DOMAIN\user: left alone
+		if (slash != std::string::npos && slash > 0 && slash + 1 < user.size() && user.find('\\', slash + 1) == std::string::npos
+		    && user.find('@', slash) == std::string::npos)
 		{
 			const std::string mapped = map_domain(user.substr(0, slash), realms);
 			if (mapped != user.substr(0, slash))

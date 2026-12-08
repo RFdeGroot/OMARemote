@@ -52,6 +52,11 @@ int main()
 	expect(user_of("me@ACME", "", "ACME.LAN"), "me@acme.lan", "upn");
 	expect(user_of("me@corp.lan", "", "ACME.LAN"), "me@corp.lan", "upn other");
 	expect(user_of("me", "", "ACME.LAN"), "me", "plain user");
+	expect(domain_of("me", "ACME ", "ACME.LAN"), "acme.lan", "trailing space");
+	expect(user_of("me@ACME ", "", "ACME.LAN"), "me@acme.lan", "upn, trailing space");
+	expect(domain_of(" ACME\\me", "", "ACME.LAN"), "acme.lan", "down-level name, leading space");
+	expect(user_of("ACME\\me@ACME", "", "ACME.LAN"), "ACME\\me@acme.lan", "down-level and upn: not split");
+	expect(domain_of("ACME\\me@ACME", "", "ACME.LAN"), "", "down-level and upn: no domain");
 
 	if (!failures)
 		printf("ok\n");
