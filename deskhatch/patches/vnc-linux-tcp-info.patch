@@ -1,0 +1,11 @@
+--- a/native/vnc/main.cpp
++++ b/native/vnc/main.cpp
+@@ -12,7 +12,7 @@
+ #include <rfb/rfbclient.h>
+ 
+ #include <netinet/in.h>
+-#include <netinet/tcp.h>
++#include <linux/tcp.h> // struct tcp_info with tcpi_bytes_received on any glibc
+ #include <poll.h>
+ 
+ #include <algorithm>

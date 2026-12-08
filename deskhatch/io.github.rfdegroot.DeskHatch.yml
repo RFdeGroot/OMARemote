@@ -1,0 +1,217 @@
+# DeskHatch spike: the shared core (omaremote-session + the native session programs + the RdpView
+# QML plugin) in org.kde.Platform, with a minimal test window (spike/) that draws one session.
+# Build: flatpak-builder --user --install --force-clean build-dir deskhatch/io.github.rfdegroot.DeskHatch.yml
+# Run:   flatpak run io.github.rfdegroot.DeskHatch <connection name or id>
+app-id: io.github.rfdegroot.DeskHatch
+runtime: org.kde.Platform
+runtime-version: '6.11'
+sdk: org.kde.Sdk
+command: deskhatch-spike
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # RDP sound and microphone (FreeRDP's PulseAudio backend; PipeWire serves it)
+  - --socket=pulseaudio
+  # ssh, Gliff and SFTP: the user's agent, ~/.ssh/config and known_hosts (written on first contact)
+  - --socket=ssh-auth
+  - --filesystem=~/.ssh
+  # Passwords: secret-tool talks to the Secret Service (KWallet, GNOME Keyring)
+  - --talk-name=org.freedesktop.secrets
+  - --talk-name=org.freedesktop.Notifications
+  # Where omaremote-session finds the session programs (tab_client) and FreeRDP's Kerberos library
+  - --env=OMAREMOTE_RDP=/app/lib/omaremote/omaremote-rdp
+  - --env=OMAREMOTE_VNC=/app/lib/omaremote/omaremote-vnc
+  - --env=OMAREMOTE_SSH=/app/lib/omaremote/omaremote-ssh
+  - --env=OMAREMOTE_GLIFF=/app/lib/omaremote/omaremote-gliff
+  - --env=QML_IMPORT_PATH=/app/lib/qml
+cleanup:
+  - /include
+  - /lib/pkgconfig
+  - /lib/cmake
+  - /share/man
+  - /share/doc
+  - '*.a'
+  - '*.la'
+
+modules:
+  # MIT Kerberos: not in the KDE runtime. FreeRDP's NLA takes the ticket itself (FILE: cache in the
+  # sandbox's /tmp; a KEYRING: cache is out of reach there).
+  - name: krb5
+    subdir: src
+    config-opts:
+      - --localstatedir=/var/lib
+      - --with-crypto-impl=openssl
+      - --without-keyutils
+      - --without-system-verto
+      - --disable-static
+    cleanup:
+      - /bin/k5srvutil
+      - /bin/kadmin
+      - /bin/ktutil
+      - /bin/sclient
+      - /bin/sim_client
+      - /bin/uuclient
+      - /bin/gss-client
+      - /sbin
+      - /share/examples
+      - /var
+    sources:
+      - type: archive
+        url: https://kerberos.org/dist/krb5/1.22/krb5-1.22.2.tar.gz
+        sha256: 3243ffbc8ea4d4ac22ddc7dd2a1dc54c57874c40648b60ff97009763554eaf13
+
+  - name: freerdp
+    buildsystem: cmake-ninja
+    builddir: true
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=RelWithDebInfo
+      - -DCMAKE_INSTALL_LIBDIR=lib
+      - -DWITH_KRB5=ON
+      - -DWITH_CLIENT=ON
+      - -DWITH_CLIENT_COMMON=ON
+      - -DWITH_CLIENT_CHANNELS=ON
+      - -DWITH_CLIENT_SDL=OFF
+      - -DWITH_X11=OFF
+      - -DWITH_WAYLAND=OFF
+      - -DWITH_SERVER=OFF
+      - -DWITH_SHADOW=OFF
+      - -DWITH_PROXY=OFF
+      - -DWITH_SAMPLE=OFF
+      - -DWITH_FFMPEG=ON
+      - -DWITH_DSP_FFMPEG=ON
+      - -DWITH_SWSCALE=ON
+      - -DWITH_PULSE=ON
+      - -DWITH_ALSA=OFF
+      - -DWITH_OSS=OFF
+      - -DWITH_CUPS=OFF
+      - -DWITH_PCSC=OFF
+      - -DWITH_PKCS11=OFF
+      - -DWITH_FUSE=OFF
+      - -DWITH_AAD=OFF
+      - -DWITH_JSON_DISABLED=ON
+      - -DWITH_MANPAGES=OFF
+      - -DCHANNEL_URBDRC=OFF
+    sources:
+      - type: archive
+        url: https://github.com/FreeRDP/FreeRDP/releases/download/3.32.2/freerdp-3.32.2.tar.gz
+        sha256: e95a505c0057e4d06a3b120477c421028769deba4db9c639ef3465d050f0955c
+
+  - name: libvncserver
+    buildsystem: cmake-ninja
+    builddir: true
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=RelWithDebInfo
+      - -DCMAKE_INSTALL_LIBDIR=lib
+      - -DWITH_OPENSSL=ON
+      - -DWITH_GNUTLS=OFF
+      - -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+      - -DWITH_GCRYPT=OFF
+      - -DWITH_SDL=OFF
+      - -DWITH_GTK=OFF
+      - -DWITH_QT=OFF
+      - -DWITH_XCB=OFF
+      - -DWITH_SYSTEMD=OFF
+      - -DWITH_FFMPEG=OFF
+      - -DWITH_LIBSSHTUNNEL=OFF
+      - -DWITH_SASL=OFF
+      - -DWITH_EXAMPLES=OFF
+      - -DWITH_TESTS=OFF
+    sources:
+      - type: archive
+        url: https://github.com/LibVNC/libvncserver/archive/refs/tags/LibVNCServer-0.9.15.tar.gz
+        sha256: 62352c7795e231dfce044beb96156065a05a05c974e5de9e023d688d8ff675d7
+
+  # wl-paste/wl-copy: the only way the UI and the session programs read the clipboard
+  - name: wl-clipboard
+    buildsystem: meson
+    config-opts:
+      - -Dzshcompletiondir=no
+      - -Dfishcompletiondir=no
+    sources:
+      - type: archive
+        url: https://github.com/bugaevc/wl-clipboard/archive/refs/tags/v2.3.0.tar.gz
+        sha256: b4dc560973f0cd74e02f817ffa2fd44ba645a4f1ea94b7b9614dacc9f895f402
+
+  # secret-tool (the runtime has libsecret but not its tool); only the tool is kept
+  - name: libsecret
+    buildsystem: meson
+    config-opts:
+      - -Dmanpage=false
+      - -Dvapi=false
+      - -Dgtk_doc=false
+      - -Dintrospection=false
+      - -Dbash_completion=disabled
+      - -Dcrypto=disabled
+      - -Dpam=false
+    cleanup:
+      - /lib
+      - /share
+    sources:
+      - type: archive
+        url: https://download.gnome.org/sources/libsecret/0.21/libsecret-0.21.8.tar.xz
+        sha256: 70e7279ccc7e8cce1bb0e1c57a3785e2c79aea6d1dd9a538abda3886f11cdf72
+
+  # PyGObject: omaremote-session's Gio (Kerberos SRV lookup, SFTP mounts)
+  - name: pygobject
+    buildsystem: meson
+    config-opts:
+      - -Dpycairo=disabled
+      - -Dtests=false
+    sources:
+      - type: archive
+        url: https://download.gnome.org/sources/pygobject/3.58/pygobject-3.58.1.tar.gz
+        sha256: 4c80598ade17fbaa7798e01a25d0bf29ce109740786026a074c5c62bb3e79d23
+
+  # The shared core from this checkout. native/ has no install rules yet: copied by hand.
+  # omaremote-ssh links libghostty-vt statically; native/ghostty-vt/build.sh builds it with its pinned
+  # Zig, from the files below (GHOSTTY_VT_SOURCES: no download, and Zig runs offline). Versions and
+  # hashes as in build.sh.
+  - name: omaremote
+    buildsystem: simple
+    build-commands:
+      - GHOSTTY_VT_SOURCES=$PWD/ghostty-sources cmake -S native -B native/build -G Ninja
+        -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_PREFIX_PATH=/app
+      - ninja -C native/build
+      - install -Dm755 -t /app/lib/omaremote native/build/omaremote-rdp native/build/omaremote-vnc
+        native/build/omaremote-ssh native/build/omaremote-gliff
+      - mkdir -p /app/lib/qml && cp -r native/build/qml/OMARemote /app/lib/qml/
+      - install -Dm755 bin/omaremote-session /app/bin/omaremote-session
+      - install -Dm644 native/build/ghostty-vt/stage/LICENSE /app/share/licenses/io.github.rfdegroot.DeskHatch/libghostty-vt.LICENSE
+    sources:
+      - type: dir
+        path: ..
+        skip:
+          - .git
+          - native/build
+          - deskhatch
+      # The runtime's glibc (2.42) has no tcpi_bytes_received in <netinet/tcp.h>; proposed to the Lead.
+      - type: patch
+        path: patches/vnc-linux-tcp-info.patch
+      - type: file
+        url: https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+        sha256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+        dest: ghostty-sources
+        only-arches: [x86_64]
+      - type: file
+        url: https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz
+        sha256: a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
+        dest: ghostty-sources
+        only-arches: [aarch64]
+      - type: file
+        url: https://release.files.ghostty.org/libghostty-vt/1.0.1/libghostty-vt-1.0.1.tar.gz
+        sha256: 333dfce97641ef9b536bb9e08907ad86abaaada50e8f7417b70d9284adef37aa
+        dest: ghostty-sources
+      - type: file
+        url: https://release.files.ghostty.org/libghostty-vt/1.0.1/libghostty-vt-1.0.1-deps.tar.gz
+        sha256: 91a4e10960a52bf5bf4b15aa2a2cddaff8a89d6cd903d3055bda4fd17de3356d
+        dest: ghostty-sources
+
+  - name: deskhatch-spike
+    buildsystem: cmake-ninja
+    builddir: true
+    sources:
+      - type: dir
+        path: spike
