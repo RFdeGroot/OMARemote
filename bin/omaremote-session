@@ -3746,6 +3746,9 @@ def describe_exit(code, log_tail, protocol="rdp"):
     """A sentence for the UI, or None when the session simply ended."""
     if protocol == "gliff":
         # omaremote-gliff says why it failed (ssh's or the server's words); 11 is a disconnect.
+        # The host ending a session that was up (error 257, exit 0) is said as RDP's server end is.
+        if code == 0 and "\n[omaremote] Disconnected by the host" in "\n" + (log_tail or ""):
+            return "Disconnected by the host"
         if code is None or code < 0 or code in (0, 11, 145):
             return None
         said = SSH_FAILED_RE.findall(log_tail or "")

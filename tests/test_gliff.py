@@ -383,7 +383,8 @@ class Decoder(unittest.TestCase):
 
     def test_the_host_ending_the_session_is_not_reconnected(self):
         """Error 257 (gliff#87): the host ended it on purpose. A dropped link is tried again, this is not;
-        a session that was up ends as a normal disconnect (exit 0, no error in the tab)."""
+        a session that was up ends with exit 0, and the tab says why, as for RDP's server end (not the
+        host's own words: those are only in the log)."""
         p = self.run_session((64, 40), "64x40", env={"FAKE_ERROR": "257", "FAKE_ERROR_TEXT": "closed on the host"})
         rc = p.wait(15)
         log = p.stdout.read()
@@ -391,7 +392,8 @@ class Decoder(unittest.TestCase):
         self.assertNotIn("reconnecting", log)
         self.assertNotIn("connection failed", log)
         self.assertEqual(rc, 0, log)
-        self.assertIsNone(session.describe_exit(rc, log, "gliff"))
+        self.assertEqual(session.describe_exit(rc, log, "gliff"), "Disconnected by the host")
+        self.assertIsNone(session.describe_exit(0, "[omaremote] session ended\n", "gliff"))
 
     def test_the_host_ending_it_before_the_first_picture_says_why(self):
         """257 before any picture: still not retried, but a failure the tab shows, with the host's words."""
