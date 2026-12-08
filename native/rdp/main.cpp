@@ -12,6 +12,7 @@
 
 #include "../common/link.hpp"
 #include "gfxguard.hpp"
+#include "realm.hpp"
 
 #include <freerdp/freerdp.h>
 #include <freerdp/client.h>
@@ -711,8 +712,12 @@ static BOOL authenticate(freerdp* instance, char** username, char** password, ch
 		freerdp_set_last_error_if_not(instance->context, FREERDP_ERROR_CONNECT_CANCELLED);
 		return FALSE;
 	}
-	replace(username, unb64(answer[1]));
-	replace(domain, unb64(answer[2]));
+	// The session's Kerberos realms (OMAREMOTE_KRB_REALMS, from its environment, not a command line)
+	std::string user = unb64(answer[1]), dom = unb64(answer[2]);
+	if (const char* realms = getenv("OMAREMOTE_KRB_REALMS"))
+		oma::map_credentials(user, dom, realms);
+	replace(username, user);
+	replace(domain, dom);
 	replace(password, unb64(answer[3]));
 	return TRUE;
 }

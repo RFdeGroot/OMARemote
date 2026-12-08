@@ -12,7 +12,7 @@
 #include <rfb/rfbclient.h>
 
 #include <netinet/in.h>
-#include <netinet/tcp.h>
+#include <linux/tcp.h>
 #include <poll.h>
 
 #include <algorithm>

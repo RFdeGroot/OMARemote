@@ -527,6 +527,68 @@ class Inheritance(unittest.TestCase):
         self.assertIn("/audio-mode:2", args)
 
 
+class PromptDomain(unittest.TestCase):
+    """A domain typed in the sign-in prompt is mapped in native/rdp (realm.hpp) like kerberos_domain."""
+    BUILD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "native", "build")
+
+    @unittest.skipUnless(os.access(os.path.join(BUILD, "rdp-realm-test"), os.X_OK), "native build missing: ninja -C native/build")
+    def test_native_mapping(self):
+        import subprocess
+        out = subprocess.run([os.path.join(self.BUILD, "rdp-realm-test")], capture_output=True, text=True, timeout=10)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_realm_agrees_with_the_domain_mapping(self):
+        conn = {"domain": "", "host": "pc.acme.lan"}
+        self.assertEqual(session.kerberos_realm(conn), "ACME.LAN")
+        self.assertEqual(session.kerberos_domain(dict(conn, domain="ACME")), session.kerberos_realm(conn).lower())
+
+
+class SearchList(unittest.TestCase):
+    def conf(self, text):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        path = os.path.join(d, "resolv.conf")
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
+    def test_bare_host_with_a_matching_search_domain(self):
+        rc = self.conf("# x\nnameserver 10.0.0.1\nsearch corp.lan acme.lan\n")
+        conn = {"domain": "ACME", "host": "dc01"}
+        self.assertEqual(session.kerberos_realm(conn, rc), "ACME.LAN")
+        self.assertEqual(session.kerberos_domain(conn, rc), "acme.lan")
+        self.assertEqual(session.kerberos_candidates(conn, rc), ["ACME.LAN", "CORP.LAN"])
+
+    def test_first_match_in_file_order_and_legacy_domain_line(self):
+        rc = self.conf("domain acme.example\nsearch acme.lan\n")
+        self.assertEqual(session.kerberos_realm({"domain": "acme", "host": "dc01"}, rc), "ACME.EXAMPLE")
+
+    def test_bare_host_without_a_match(self):
+        rc = self.conf("search corp.lan\n")
+        conn = {"domain": "acme", "host": "dc01"}
+        self.assertIsNone(session.kerberos_realm(conn, rc))
+        self.assertEqual(session.kerberos_domain(conn, rc), "acme")
+        self.assertEqual(session.kerberos_candidates(dict(conn, domain=""), rc), ["CORP.LAN"])
+
+    def test_ip_host_ignores_the_search_list(self):
+        rc = self.conf("search acme.lan\n")
+        for host in ("10.0.0.5", "fe80::1"):
+            conn = {"domain": "acme", "host": host}
+            self.assertIsNone(session.kerberos_realm(conn, rc))
+            self.assertEqual(session.kerberos_domain(conn, rc), "acme")
+            self.assertEqual(session.kerberos_candidates(conn, rc), [])
+
+    def test_fqdn_host_still_prefers_its_suffix(self):
+        rc = self.conf("search corp.lan\n")
+        conn = {"domain": "corp", "host": "pc.acme.lan"}
+        self.assertEqual(session.kerberos_realm(conn, rc), "ACME.LAN")
+        self.assertEqual(session.kerberos_candidates(conn, rc), ["ACME.LAN"])
+
+    def test_missing_file_and_junk(self):
+        self.assertEqual(session.search_domains("/nonexistent/resolv.conf"), [])
+        self.assertEqual(session.search_domains(self.conf("search bad$name.lan ok.lan\n")), ["ok.lan"])
+
+
 class ShortDomain(unittest.TestCase):
     def test_netbios_name_becomes_the_hosts_dns_domain(self):
         self.assertEqual(session.kerberos_domain({"domain": "acme", "host": "pc.acme.lan"}), "acme.lan")

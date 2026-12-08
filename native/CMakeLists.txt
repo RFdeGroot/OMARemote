@@ -25,6 +25,9 @@ target_compile_options(omaremote-rdp PRIVATE -Wall -Wextra -Wno-unused-parameter
 add_executable(rdp-gfx-test rdp/gfxguard-test.cpp rdp/gfxguard.cpp)
 target_link_libraries(rdp-gfx-test PRIVATE omaremote-link PkgConfig::FREERDP)
 target_compile_options(rdp-gfx-test PRIVATE -Wall -Wextra)
+# rdp-realm-test: the sign-in prompt's domain mapping (tests/test_session.py).
+add_executable(rdp-realm-test rdp/realm-test.cpp)
+target_compile_options(rdp-realm-test PRIVATE -Wall -Wextra)
 
 # VNC sessions, on libvncclient.
 pkg_check_modules(VNC REQUIRED IMPORTED_TARGET libvncclient)
@@ -81,6 +84,7 @@ pkg_check_modules(AV REQUIRED IMPORTED_TARGET libavcodec libavutil)
 # Decoded surfaces handed to the UI as dmabufs: libva's export, libdrm's format codes.
 pkg_check_modules(VA REQUIRED IMPORTED_TARGET libva libdrm)
 pkg_check_modules(WAYLAND REQUIRED IMPORTED_TARGET wayland-client)
+pkg_check_modules(WLPROTO REQUIRED wayland-protocols)
 pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
 # The clipboard, through ext-data-control (generated here).

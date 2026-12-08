@@ -4307,15 +4307,65 @@ KDC_PROBE_TIMEOUT = 1.5
 KDC_KEEP = 3
 
 
-def kerberos_realm(conn):
-    """The realm Kerberos will use: a dotted domain, else the host's DNS suffix. None for IPs and bare names."""
+RESOLV_CONF = "/etc/resolv.conf"
+SEARCH_MAX = 8
+
+
+def search_domains(path=None):
+    """The DNS search list (the search and legacy domain lines of resolv.conf), in file order, plain
+    host-name entries with a dot only, at most SEARCH_MAX. A local read; nothing is resolved."""
+    found = []
+    try:
+        with open(path or RESOLV_CONF, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return found
+    for line in lines:
+        parts = line.split("#")[0].split(";")[0].split()
+        if len(parts) > 1 and parts[0] in ("search", "domain"):
+            for name in parts[1:]:
+                name = name.strip(".")
+                if "." in name and HOST_RE.match(name) and re.fullmatch(r"[A-Za-z0-9.-]+", name) and name not in found:
+                    found.append(name)
+    return found[:SEARCH_MAX]
+
+
+def bare_host(conn):
+    """True for a host name without a dot that is not an IP address."""
+    host = (conn.get("host") or "").strip()
+    if not host or "." in host or ":" in host or host.isdigit():
+        return False
+    return True
+
+
+def kerberos_realm(conn, resolv_conf=None):
+    """The realm Kerberos will use: a dotted domain, else the host's DNS suffix; for a bare host name
+    the search domain whose first label is the (NetBIOS) domain. None for IPs and when nothing matches."""
     domain = (conn.get("domain") or "").strip()
     if "." in domain:
         return domain.upper()
     host = (conn.get("host") or "").strip()
+    if bare_host(conn):
+        if domain:
+            for name in search_domains(resolv_conf):
+                if name.split(".")[0].upper() == domain.upper():
+                    return name.upper()
+        return None
     if not host or "." not in host or re.fullmatch(r"[\d.]+|\[?[0-9a-fA-F:]+\]?", host):
         return None
     return host.split(".", 1)[1].upper()
+
+
+def kerberos_candidates(conn, resolv_conf=None):
+    """The realms native/rdp may map a domain typed in the sign-in prompt to, in order: the realm, then
+    (for a bare host name only) the DNS search domains."""
+    out = []
+    realm = kerberos_realm(conn, resolv_conf)
+    if realm and HOST_RE.match(realm):
+        out.append(realm)
+    if bare_host(conn):
+        out += [n.upper() for n in search_domains(resolv_conf) if n.upper() not in out]
+    return out[:SEARCH_MAX]
 
 
 def srv_records(name):
@@ -4415,20 +4465,20 @@ def krb5_config(realm, kdcs, host=""):
     return "\n".join(lines)
 
 
-def kerberos_domain(conn):
+def kerberos_domain(conn, resolv_conf=None):
     """The domain to sign in with: a NetBIOS name ("acme") becomes the matching DNS domain
     ("acme.lan") when the host lives there, because Kerberos needs the DNS name as its realm and
     FreeRDP takes the realm from the domain. NTLM accepts either form."""
     domain = (conn.get("domain") or "").strip()
-    realm = kerberos_realm(conn)
+    realm = kerberos_realm(conn, resolv_conf)
     if domain and "." not in domain and realm and realm.split(".")[0] == domain.upper():
         return realm.lower()
     return domain
 
 
-def kerberos_env(conn, runtime_dir=RUNTIME_DIR, discover=discover_kdcs):
+def kerberos_env(conn, runtime_dir=RUNTIME_DIR, discover=discover_kdcs, resolv_conf=None):
     """Environment for FreeRDP so Kerberos goes straight to reachable KDCs; {} when not applicable."""
-    realm = kerberos_realm(conn)
+    realm = kerberos_realm(conn, resolv_conf)
     if not realm or not HOST_RE.match(realm):
         return {}  # the realm names the cache and config files: a plain name only
     manual = [k.strip() for k in (conn.get("kdc") or "").split(",") if k.strip()]
@@ -4716,6 +4766,11 @@ def supervise(conn, sid, tab=None):
         return 1
     env = dict(os.environ, SDL_APP_ID=SESSION_APP_ID, WLOG_LEVEL=os.environ.get("WLOG_LEVEL", "INFO"),
                **krb_env)
+    if protocol == "rdp":
+        # For a domain typed in the sign-in prompt (native/rdp/realm.hpp maps it like kerberos_domain)
+        candidates = kerberos_candidates(conn)
+        if candidates:
+            env["OMAREMOTE_KRB_REALMS"] = " ".join(candidates)
     # The stage markers below are DEBUG lines; raise only their tags, not the whole log.
     env.setdefault("WLOG_FILTER", "com.freerdp.core.nego:DEBUG,com.freerdp.core.auth:DEBUG,com.winpr.negotiate:DEBUG")
     state["stage"] = "Connecting"
