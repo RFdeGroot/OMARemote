@@ -23,6 +23,7 @@ Sections, in order (`# ------- <name>` lines):
 | Section | What |
 | --- | --- |
 | store | `read_store` (`read`: bounded, for the window and the plugin; counts `STORE_MAX_*`, `store_counts`), `load_data`, `load_connections` (saved + quick), `resolve` (group inheritance), `mark_connected` |
+| store edits | `store_op` (`store <op>`: lock on `connections.json.lock`, `read_store`, one of `STORE_OPS`, `store_counts`, `store_text` + `store_write`: atomic, 0600, through a symlink), the ops `store_*` (Store.qml's functions, mirrored: `js_*` helpers for what JavaScript does with a value), `store_resolve`/`store_resolved` (`read resolved`), `store_command` (stdin, `STORE_OP_MAX_BYTES`) |
 | export, import and sync | `portable`, `merge` (guards: `LOCAL_KEYS`, `ADDRESS_KEYS`, `_signs_in_here`, tombstones), `HOST_RE`, `ID_RE`; budgets of a round: `SYNC_PEER*`, `SYNC_MAX_*`, `answer_json` + `limit_memory` (also import) |
 | keyring | secret-tool calls, labels by id |
 | scaling | monitor scale, desktop scale |
@@ -35,7 +36,7 @@ Sections, in order (`# ------- <name>` lines):
 | session state | the runtime state files, `list_sessions` (newest `SESSIONS_MAX`, own ordinary log only) |
 | supervisor | `main()`: the command switch (`if cmd == "…"`), launching and watching a session |
 
-Commands (`omaremote-session <cmd>`; `run_bounded` caps what each one the window reads whole prints, `ANSWER_LIMITS`): read list stop forget args export import sync pick ssh-keys
+Commands (`omaremote-session <cmd>`; `run_bounded` caps what each one the window reads whole prints, `ANSWER_LIMITS`): read store list stop forget args export import sync pick ssh-keys
 import-sources import-scan import-foreign ssh-config watch-folder system-name paths view float terminal-tag summon open-window toggle place
 hide close-key browse unmount mounts restart-gvfs hotkeys hypr-hotkeys fullscreen center plugin-check
 update-check focus monitor-scale terminal-glass secret, plus launch.
@@ -107,6 +108,10 @@ Build: `ninja -C native/build`.
   (the updater), test_qml_palette.py (Commons.Color, PlainText), test_paste.py (Input.qml and
   PasteGuard, offscreen through tests/qml/paste.qml; needs the native build), test_limits.py (field
   limits: UI and backend equal, every Input names one, import and sync refuse longer),
+  test_store.py (ui/Store.qml against a file on disk, headless in `qs`), test_store_ops.py (the backend's
+  `store <op>` against Store.qml: the same steps leave the same file, with the clock and ids made equal in
+  both; two processes at once, unknown keys, a file that does not read, links, bounds; deleted with the JS
+  copy when the window switches over),
   test_quick.py (Format.quickCredential through tests/qml/format.qml), test_import.py (.rdp, Remmina,
   1Remote, ~/.ssh/config: parsers, refused values, idempotent re-import), test_gliff.py (the protocol
   against gliff-proto's fixtures via gliff-proto-test, the ssh command, exit messages; Decoder: omaremote-gliff against a fake

@@ -43,7 +43,9 @@ so closing the window never closes a remote desktop.
   omaremote-session sync [--allow-deletions <system,…>] [--allow-address <id,…>]
                                          one round of folder sync, JSON for the UI
   omaremote-session system-name          this system's name in the sync folder
-  omaremote-session read connections|favourites|last-connected|log <session id>   one of OMARemote's files, bounded, JSON
+  omaremote-session read connections|favourites|last-connected|resolved|log <session id>   one of OMARemote's files, bounded, JSON
+  omaremote-session store <op>           one edit of connections.json (upsert, trash, set-group, …): the
+                                         arguments as a JSON object on stdin, the answer {"ok": …} (see store_op)
   omaremote-session watch-folder <dir>   print each *.omaremote.json that arrives or changes there
   omaremote-session ssh-keys             keys in ~/.ssh (files, and agent keys by their .pub), JSON
   omaremote-session ssh-config           write ~/.ssh/omaremote.conf for SSH connections with a key
@@ -55,6 +57,7 @@ import base64
 import bisect
 import configparser
 import contextlib
+import copy
 import errno
 import fcntl
 import glob
@@ -66,6 +69,7 @@ import itertools
 import json
 import math
 import os
+import random
 import re
 import shlex
 import shutil
@@ -1297,7 +1301,16 @@ def read_store(what, path=CONNECTIONS, last_path=LAST_CONNECTED):
       favourites    {"exists", "favourites": [{id, name, host, protocol, group}], "more"}: the
                     favourite connections, the first FAVOURITES_MAX in the file's order
       last-connected  {id: ms}: when each was last up (at most LAST_CONNECTED_KEPT; not a symlink)
+      resolved      what `connections` answers, and the connections, the trash and the quick ones as
+                    the window shows them (store_resolved: Store.qml's resolve, last-connected merged)
     Raises OSError (unreadable) or ValueError (read, but refused: not JSON, too large or too many)."""
+    if what == "resolved":
+        answer = read_store("connections", path, last_path)
+        try:
+            last = read_store("last-connected", path, last_path)
+        except (OSError, ValueError):
+            last = {}  # the stamps are an extra: the list shows without them
+        return dict(answer, **store_resolved(answer["data"], last))
     if what == "last-connected":
         try:
             data = read_json_file(last_path, follow=False, limit=LAST_CONNECTED_MAX_BYTES)
@@ -1347,7 +1360,7 @@ def read_store(what, path=CONNECTIONS, last_path=LAST_CONNECTED):
 # all of it, so more is never printed. A JSON command answers {"error"} instead, a plain one
 # (ANSWER_PLAIN) nothing; both exit ANSWER_TOO_LARGE. Commands not named here stream, or nothing reads them whole.
 ANSWER_LIMITS = dict.fromkeys(("sync", "import", "import-scan", "import-foreign", "export"), ANSWER_MAX_BYTES)
-ANSWER_LIMITS.update({"read": ANSWER_MAX_BYTES, "list": 4 << 20, "hotkeys": 4 << 20, "hypr-hotkeys": 1 << 20,
+ANSWER_LIMITS.update({"read": ANSWER_MAX_BYTES, "store": 1 << 20, "list": 4 << 20, "hotkeys": 4 << 20, "hypr-hotkeys": 1 << 20,
                       "ssh-keys": 1 << 20, "self": 1 << 20, "mounts": 1 << 20, "import-sources": 1 << 20,
                       "ssh-config": 1 << 20, "pick": 1 << 20, "browse": 64 << 10, "unmount": 64 << 10,
                       "restart-gvfs": 64 << 10, "paths": 64 << 10, "update-check": 64 << 10,
@@ -1527,6 +1540,894 @@ def export_file(file_path, path=CONNECTIONS, now=None):
         target = os.path.join(target, "omaremote-connections.json")
     write_json_atomic(target, out)
     return {"file": target, "connections": len(out["connections"]), "groups": len(out["groups"])}
+
+
+# ---------------------------------------------------------------- store edits
+#
+# Every edit of connections.json, as `omaremote-session store <op>`: the arguments are one JSON
+# object on stdin (names, hosts and user names never go on a command line), the answer one line,
+# {"ok": true, ...} or {"ok": false, "error": "…"}. These mirror the functions of ui/Store.qml one
+# for one (tests/test_store_ops.py runs both and compares the files they write), including where
+# that file is odd: a difference is a bug on one side, a quirk is kept on both and listed in the
+# test. What is not Store.qml's: the edits hold a lock (two writers lose nothing), keep every
+# key they do not know (also top-level ones), refuse a file that does not read, and write the file
+# atomically.
+#
+# Layout: the helpers that read like JavaScript (`js_*`), `store_resolve` (Store.resolve) and
+# `store_resolved` (`read resolved`), the ops (`store_*`, each a function of the file's data, the
+# arguments and the time, returning (answer, whether to write)), `STORE_OPS`, and `store_op`, which
+# locks, reads, applies, checks and writes.
+
+STORE_OP_MAX_BYTES = 1 << 20     # what one op reads on stdin: the largest is a list of 2000 ids
+STORE_LOCK_WAIT = 10.0           # seconds an op waits for another one's lock
+STORE_QUICK_KEPT = 10            # quick connections kept (Store.quickKept)
+STORE_VERSION = 3                # "version" in connections.json
+STORE_TOP_KEYS = ("ui", "credentials", "groups", "connections", "trash", "deleted", "deletedGroups", "quick")
+STORE_RESOLVED_ONLY = ("credentialSource", "secretKind", "secretId")
+# What a resolved connection starts from (Store.defaults): DEFAULTS, and how it signs in.
+STORE_VIEW_DEFAULTS = dict(DEFAULTS, credential="custom")
+_MISSING = object()
+
+
+class StoreRefused(ValueError):
+    """An op the store does not take (bad arguments, a file that does not read, a limit)."""
+
+
+def store_random():
+    """Math.floor(Math.random() * 1e6) (a test replaces it, as it replaces now_ms)."""
+    return random.SystemRandom().randrange(1000000)
+
+
+def _base36(n):
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    out = ""
+    while True:
+        n, r = divmod(n, 36)
+        out = digits[r] + out
+        if n == 0:
+            return out
+
+
+def store_new_id(prefix, now, taken=()):
+    """Store.newId: the prefix, the time in ms and a random number, both in base 36. One already
+    taken is made again (Store.qml has no such check)."""
+    while True:
+        made = prefix + _base36(int(now)) + _base36(store_random())
+        if made not in taken:
+            return made
+
+
+# -- what JavaScript does with a value, for the places Store.qml leans on it
+
+def js_truthy(v):
+    if isinstance(v, (dict, list)):
+        return True  # an object is truthy even when empty
+    if isinstance(v, float) and v != v:
+        return False
+    return bool(v)
+
+
+_JS_NUMBER = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
+
+
+def js_number(v):
+    """Number(v): nan where JavaScript gives NaN; whole numbers as int."""
+    if isinstance(v, bool):
+        return int(v)
+    if v is None:
+        return 0
+    if isinstance(v, str):
+        s = v.strip()
+        if s == "":
+            return 0
+        if not _JS_NUMBER.fullmatch(s):
+            return math.nan
+        v = float(s)
+    if isinstance(v, (int, float)):
+        if isinstance(v, float) and v.is_integer() and abs(v) < 1e15:
+            return int(v)
+        return v
+    return math.nan
+
+
+def js_num_or_zero(v):
+    """Number(v) || 0."""
+    n = js_number(v if js_truthy(v) else 0)
+    return 0 if n != n else n
+
+
+def js_str(v):
+    """String(v)."""
+    if v is _MISSING:
+        return "undefined"
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, float):
+        return str(int(v)) if v.is_integer() and abs(v) < 1e21 else repr(v)
+    if isinstance(v, list):
+        return ",".join("" if x is None else js_str(x) for x in v)
+    if isinstance(v, dict):
+        return "[object Object]"
+    return str(v)
+
+
+def js_parse_int(v):
+    """parseInt(v) || 0 (the leading digits of its string)."""
+    m = re.match(r"\s*([+-]?\d+)", js_str(v))
+    return int(m.group(1)) if m else 0
+
+
+def js_host_port(c):
+    """Store.hostPort: "host:port" as notThisComputer keeps it."""
+    host = re.sub(r"^\[|\]$", "", js_str(c.get("host") or "").strip()).lower()
+    return "%s:%d" % (host, js_parse_int(c.get("port")) or 22)
+
+
+def _dicts(items):
+    return [c for c in items if isinstance(c, dict)]
+
+
+def _same_id(c, cid):
+    return isinstance(c, dict) and c.get("id") == cid
+
+
+def store_group(data, name):
+    """Store.group: {credential, settings} of a group (empty for one that is not there)."""
+    g = data["groups"].get(name or "")
+    g = g if isinstance(g, dict) else {}
+    settings = g.get("settings")
+    return {"credential": g.get("credential") if js_truthy(g.get("credential")) else "",
+            "settings": settings if isinstance(settings, dict) else {}}
+
+
+def store_resolve(c, data, last_seen):
+    """Store.resolve: a connection as the window shows and uses it. Not `resolve`: that one feeds
+    the session programs (its secretId and port differ in small ways); the window's display and
+    the editor's inheritance rest on this."""
+    g = store_group(data, c.get("group"))
+    out = dict(STORE_VIEW_DEFAULTS)
+    for k, v in g["settings"].items():
+        if k in SETTING_KEYS:
+            out[k] = v
+    out.update(c)
+    if not js_truthy(c.get("port")):
+        protocol = out.get("protocol")
+        out["port"] = DEFAULT_PORTS.get(protocol if isinstance(protocol, str) and protocol else "rdp") or 3389
+    out["lastConnected"] = max(js_num_or_zero(out.get("lastConnected")),
+                               js_num_or_zero(last_seen.get(c.get("id"))))
+    mode = c.get("credential") if js_truthy(c.get("credential")) else "custom"
+    if mode == "custom":
+        out.update(credentialSource="custom", secretKind="connection")
+        out.pop("secretId", None)
+        if "id" in c:
+            out["secretId"] = c["id"]
+    else:
+        cred_id = g["credential"] if mode == "inherit" else mode
+        cred = next((x for x in data["credentials"] if isinstance(x, dict) and x.get("id") == cred_id), None) \
+            if js_truthy(cred_id) else None
+        for key, empty in (("username", ""), ("domain", "")):
+            if cred is None:
+                out[key] = empty
+            elif key in cred:
+                out[key] = cred[key]
+            else:
+                out.pop(key, None)  # undefined in JavaScript: not in the JSON
+        out["savePassword"] = js_truthy(cred.get("savePassword")) if cred else False
+        out.update(credentialSource="group" if mode == "inherit" else "set", secretKind="credential",
+                   secretId=cred_id if js_truthy(cred_id) else "")
+    return out
+
+
+def store_filled(data):
+    """The data of a file as the ops work on it: every list and object there (a missing one is empty)."""
+    for key in ("credentials", "connections", "trash", "quick"):
+        if data.get(key) is None:
+            data[key] = []
+    for key in ("ui", "groups", "deleted", "deletedGroups"):
+        if data.get(key) is None:
+            data[key] = {}
+    return data
+
+
+def store_resolved(data, last_seen):
+    """`read resolved`, the rest of its answer: Store.connections, trashedConnections and
+    quickConnections (the entries Store.parse keeps: those with an id)."""
+    data = store_filled(dict(data))
+    with_id = lambda c: isinstance(c, dict) and js_truthy(c.get("id"))
+    view = dict(data, credentials=[c for c in data["credentials"] if with_id(c)])
+    last_seen = last_seen if isinstance(last_seen, dict) else {}
+    trash = []
+    for t in data["trash"]:
+        if isinstance(t, dict) and isinstance(t.get("connection"), dict) and js_truthy(t["connection"].get("id")):
+            c = store_resolve(t["connection"], view, last_seen)
+            c["trashedAt"] = t["deleted"] if js_truthy(t.get("deleted")) else 0
+            c["trashedFrom"] = t["from"] if js_truthy(t.get("from")) else "local"
+            trash.append(c)
+    quick = []
+    for c in data["quick"]:
+        if with_id(c):
+            r = store_resolve(c, view, last_seen)
+            r["quick"] = True
+            r["lastConnected"] = r["lastConnected"] if js_truthy(r["lastConnected"]) \
+                else math.floor(js_num_or_zero(c.get("used")) / 1000)
+            quick.append(r)
+    return {"connections": [store_resolve(c, view, last_seen) for c in data["connections"] if with_id(c)],
+            "trash": trash, "quick": quick}
+
+
+def store_normalize(c, data):
+    """Store.normalize: a full connection as the editor holds it, down to what differs from what it
+    inherits."""
+    base = store_resolve({"group": c.get("group"), "credential": "custom"}, data, {})
+    out = {}
+    for k, v in c.items():
+        if k in STORE_RESOLVED_ONLY:
+            continue
+        if k in SETTING_KEYS and js_str(v) == js_str(base.get(k, _MISSING)):
+            continue
+        out[k] = v
+    if js_truthy(out.get("credential")) and out["credential"] != "custom":
+        for k in ("username", "domain", "savePassword"):
+            out.pop(k, None)
+    return out
+
+
+def store_credential_after_move(c, name, data):
+    """Store.credentialAfterMove: the credentials a connection uses after moving into a group."""
+    mode = c.get("credential") if js_truthy(c.get("credential")) else "custom"
+    if c.get("protocol") in ("ssh", "gliff"):
+        return mode
+    group_set = store_group(data, name)["credential"]
+    if group_set and mode == "custom" and not js_truthy(c.get("username")):
+        return "inherit"
+    if not group_set and mode == "inherit":
+        return "custom"
+    return mode
+
+
+# -- what the arguments of an op may be
+
+def _arg_names(args, allowed, required=()):
+    if not isinstance(args, dict):
+        raise StoreRefused("the arguments are not an object")
+    for key in args:
+        if key not in allowed:
+            raise StoreRefused(f"unknown argument: {key}")
+    for key in required:
+        if key not in args:
+            raise StoreRefused(f"missing argument: {key}")
+
+
+def _utf16(s):
+    return len(s.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def _arg_text(args, key, limit, empty=True, default=None):
+    v = args.get(key, default)
+    if not isinstance(v, str):
+        raise StoreRefused(f"{key} is not text")
+    if not empty and v == "":
+        raise StoreRefused(f"{key} is empty")
+    if _utf16(v) > limit:
+        raise StoreRefused(f"{key} is longer than {limit}")
+    return v
+
+
+def _arg_id(args, key="id", empty=False):
+    v = args.get(key)
+    if not isinstance(v, str) or not (ID_RE.match(v) or (empty and v == "")):
+        raise StoreRefused(f"{key} is not an id")
+    return v
+
+
+def _arg_ids(args, key="ids"):
+    v = args.get(key)
+    if not isinstance(v, list) or len(v) > STORE_MAX_CONNECTIONS:
+        raise StoreRefused(f"{key} is not a list of at most {STORE_MAX_CONNECTIONS} ids")
+    for x in v:
+        if not isinstance(x, str) or not ID_RE.match(x):
+            raise StoreRefused(f"{key} holds what is not an id")
+    return v
+
+
+def _arg_bool(args, key, default=False):
+    v = args.get(key, default)
+    if not isinstance(v, bool):
+        raise StoreRefused(f"{key} is not true or false")
+    return v
+
+
+def _arg_group(args, key="name", empty=False):
+    return _arg_text(args, key, LIMITS["name"], empty=empty)
+
+
+def _check_fields(fields, what, connection):
+    """Types and lengths of a connection's (or a group's settings') values, as import and sync hold them."""
+    odd = odd_types(fields, connection=connection)
+    if odd:
+        raise StoreRefused(f"{what}: {odd} is not the kind of value OMARemote keeps")
+    over = too_long(fields)
+    if over:
+        raise StoreRefused(f"{what}: {over[0]} is longer than {over[1]}")
+    port = fields.get("port")
+    if js_truthy(port) and isinstance(port, (int, str)) and not 0 < js_number(port) <= 65535:
+        raise StoreRefused(f"{what}: port is not 1 to 65535")
+
+
+def _check_connection(c, what="connection"):
+    if not isinstance(c, dict):
+        raise StoreRefused(f"{what} is not an object")
+    if not isinstance(c.get("id", ""), str) or not (c.get("id", "") == "" or ID_RE.match(c["id"])):
+        raise StoreRefused(f"{what}: id is not an id")
+    _check_fields(dict(c, id=c.get("id") or "x"), what, True)
+    for key in ("credential",):
+        if not isinstance(c.get(key, ""), str) or _utf16(c.get(key, "")) > LIMITS["standard"]:
+            raise StoreRefused(f"{what}: {key} is not text of at most {LIMITS['standard']}")
+    if "used" in c and (not isinstance(c["used"], _NUMBER) or isinstance(c["used"], bool)):
+        raise StoreRefused(f"{what}: used is not a number")
+    return c
+
+
+def _stored_get(data, cid):
+    return next((c for c in data["connections"] if _same_id(c, cid)), None)
+
+
+def _taken_ids(data):
+    taken = set()
+    for c in data["connections"] + data["quick"] + [t.get("connection") for t in data["trash"] if isinstance(t, dict)]:
+        if isinstance(c, dict):
+            taken.add(c.get("id"))
+            taken.update(a for a in c.get("aliases") or [] if isinstance(a, str))
+    taken.update(c.get("id") for c in data["credentials"] if isinstance(c, dict))
+    return taken
+
+
+def _clone(v):
+    return copy.deepcopy(v)
+
+
+# -- the ops (Store.qml's function of that name; its answer is what it returned)
+
+def store_upsert(data, args, now):
+    """upsert {connection}: a full connection as the editor holds it; keeps what the stored one had
+    that no editor sets (keys this build does not know, which Store.upsert would lose). {id}."""
+    _arg_names(args, ("connection",), ("connection",))
+    c = _check_connection(args["connection"])
+    copy_ = store_normalize(c, data)
+    if not js_truthy(copy_.get("id")):
+        copy_["id"] = store_new_id("c-", now, _taken_ids(data))
+    copy_["modified"] = now
+    at = -1
+    for i, x in enumerate(data["connections"]):
+        if _same_id(x, copy_["id"]):
+            at = i
+    if at >= 0:
+        for k, v in data["connections"][at].items():
+            if k not in copy_ and k not in DEFAULTS and k not in STORE_RESOLVED_ONLY:
+                copy_[k] = v
+        data["connections"][at] = copy_
+    else:
+        data["connections"].append(copy_)
+    return {"id": copy_["id"]}, True
+
+
+def store_duplicate(data, args, now):
+    """duplicate {id}: a copy named "<name> (copy)", without the original's saved passwords. {id}."""
+    _arg_names(args, ("id",), ("id",))
+    c = _stored_get(data, _arg_id(args))
+    if c is None:
+        raise StoreRefused("no such connection")
+    dup = _clone(c)
+    dup["id"] = store_new_id("c-", now, _taken_ids(data))
+    dup["name"] = (c.get("name") or c.get("host") or "") + " (copy)"
+    dup["lastConnected"] = 0
+    dup["modified"] = now
+    if (dup.get("credential") if js_truthy(dup.get("credential")) else "custom") == "custom":
+        dup["savePassword"] = False  # the password belongs to the original's keyring entry
+    dup["gatewaySavePassword"] = False  # and so does the gateway's
+    data["connections"].append(dup)
+    return {"id": dup["id"]}, True
+
+
+def _trash_id(e):
+    c = e.get("connection") if isinstance(e, dict) else None
+    return c.get("id") if isinstance(c, dict) else None
+
+
+def store_trash(data, args, now):
+    """trash {ids, from?}: to the trash, with a tombstone. {dropped}: the ids pushed out of a full
+    trash (their keyring passwords go)."""
+    _arg_names(args, ("ids", "from"), ("ids",))
+    ids = _arg_ids(args)
+    origin = _arg_text(args, "from", LIMITS["name"]) if "from" in args else "local"
+    bin_ = list(data["trash"])
+    gone = dict(data["deleted"])
+    kept = []
+    for c in data["connections"]:
+        if isinstance(c, dict) and c.get("id") in ids:
+            bin_.append({"connection": c, "deleted": now, "from": origin or "local"})
+            gone[c["id"]] = now
+        else:
+            kept.append(c)
+    data["connections"] = kept
+    dropped = []
+    if len(bin_) > STORE_MAX_TRASH:
+        bin_.sort(key=lambda e: js_num_or_zero(e.get("deleted")) if isinstance(e, dict) else 0, reverse=True)
+        dropped = [_trash_id(e) for e in bin_[STORE_MAX_TRASH:] if _trash_id(e) is not None]
+        del bin_[STORE_MAX_TRASH:]
+    data["trash"], data["deleted"] = bin_, gone
+    return {"dropped": dropped}, True
+
+
+def _trashed(data, cid):
+    for i, t in enumerate(data["trash"]):
+        if isinstance(t, dict) and isinstance(t.get("connection"), dict) and t["connection"].get("id") == cid:
+            return i
+    return -1
+
+
+def store_restore(data, args, now):
+    """restore {id}: out of the trash as it was, newer than its deletion everywhere."""
+    _arg_names(args, ("id",), ("id",))
+    cid = _arg_id(args)
+    at = _trashed(data, cid)
+    if at < 0:
+        raise StoreRefused("not in the trash")
+    c = _clone(data["trash"][at]["connection"])
+    c["modified"] = now
+    del data["trash"][at]
+    data["deleted"].pop(cid, None)
+    data["connections"].append(c)
+    return {}, True
+
+
+def store_purge(data, args, now):
+    """purge {id}: out of the trash for good (the deletion itself still travels)."""
+    _arg_names(args, ("id",), ("id",))
+    cid = _arg_id(args)
+    data["trash"] = [e for e in data["trash"]
+                     if not (isinstance(e, dict) and isinstance(e.get("connection"), dict) and e["connection"].get("id") == cid)]
+    return {}, True
+
+
+def store_purge_old(data, args, now):
+    """purge-old {}: the trash entries past 30 days go. {purged}: their ids (their keyring passwords go)."""
+    _arg_names(args, ())
+    cutoff = now - TRASH_DAYS * DAY_MS
+    is_old = lambda e: _trash_id(e) is not None and js_num_or_zero(e.get("deleted")) < cutoff
+    old = [e["connection"]["id"] for e in data["trash"] if is_old(e)]
+    if not old:
+        return {"purged": []}, False
+    data["trash"] = [e for e in data["trash"] if not is_old(e)]
+    data["deleted"] = {k: v for k, v in data["deleted"].items() if js_number(v) >= cutoff}
+    return {"purged": old}, True
+
+
+def store_touch(data, args, now):
+    """touch {ids}: connections stamped now so they win over a deletion elsewhere; one in the trash
+    stays there, deleted again now."""
+    _arg_names(args, ("ids",), ("ids",))
+    ids = _arg_ids(args)
+    for c in data["connections"]:
+        if isinstance(c, dict) and c.get("id") in ids:
+            c["modified"] = now
+    gone = _clone(data["deleted"])
+    for t in data["trash"]:
+        if isinstance(t, dict) and isinstance(t.get("connection"), dict) and t["connection"].get("id") in ids:
+            t["deleted"] = now
+            gone[t["connection"]["id"]] = now
+    data["deleted"] = gone
+    return {}, True
+
+
+def store_touch_groups(data, args, now):
+    """touch-groups {names}: the same for groups."""
+    _arg_names(args, ("names",), ("names",))
+    names = args["names"]
+    if not isinstance(names, list) or len(names) > STORE_MAX_GROUPS:
+        raise StoreRefused(f"names is not a list of at most {STORE_MAX_GROUPS} names")
+    for n in names:
+        _arg_group({"n": n}, "n", empty=True)
+    if not names:
+        return {}, False
+    for n in names:
+        if isinstance(data["groups"].get(n), dict):
+            data["groups"][n]["modified"] = now
+    return {}, True
+
+
+def store_toggle_favourite(data, args, now):
+    """toggle-favourite {id}"""
+    _arg_names(args, ("id",), ("id",))
+    cid = _arg_id(args)
+    for c in data["connections"]:
+        if _same_id(c, cid):
+            c["favourite"] = not js_truthy(c.get("favourite"))
+            c["modified"] = now
+    return {}, True
+
+
+def store_set_not_this_computer(data, args, now):
+    """set-not-this-computer {id, on}: this system's only, so no new `modified`."""
+    _arg_names(args, ("id", "on"), ("id", "on"))
+    cid, on = _arg_id(args), _arg_bool(args, "on")
+    for c in data["connections"]:
+        if _same_id(c, cid):
+            if on:
+                c["notThisComputer"] = js_host_port(store_resolve(c, data, {}))
+            else:
+                c.pop("notThisComputer", None)
+    return {}, True
+
+
+def store_upsert_credential(data, args, now):
+    """upsert-credential {credential: {id?, username?, domain?, savePassword?}}: {id}. Keys of the
+    set this build does not know stay."""
+    _arg_names(args, ("credential",), ("credential",))
+    cred = args["credential"]
+    if not isinstance(cred, dict):
+        raise StoreRefused("credential is not an object")
+    for key in cred:
+        if key not in ("id", "username", "domain", "savePassword"):
+            raise StoreRefused(f"credential: unknown key {key}")
+    if cred.get("id") not in (None, ""):
+        _arg_id(cred)
+    for key, limit in (("username", LIMITS["user"]), ("domain", LIMITS["domain"])):
+        if cred.get(key) is not None:
+            _arg_text(cred, key, limit)
+    cid = cred.get("id") or store_new_id("k-", now, _taken_ids(data))
+    new = {"id": cid, "username": cred.get("username") or "", "domain": cred.get("domain") or "",
+           "savePassword": js_truthy(cred.get("savePassword"))}
+    old = [c for c in data["credentials"] if _same_id(c, cid)]
+    if old:
+        new = dict(old[-1], **new)
+    at = -1
+    for i, c in enumerate(data["credentials"]):
+        if _same_id(c, cid):
+            at = i
+    lst = [c for c in data["credentials"] if not _same_id(c, cid)]
+    if at >= 0:
+        lst.insert(at, new)
+    else:
+        lst.append(new)
+    data["credentials"] = lst
+    return {"id": cid}, True
+
+
+def store_remove_credential(data, args, now):
+    """remove-credential {id}: groups and connections that used it ask for credentials from now on."""
+    _arg_names(args, ("id",), ("id",))
+    cid = _arg_id(args)
+    data["credentials"] = [c for c in data["credentials"] if not _same_id(c, cid)]
+    for g in data["groups"].values():
+        if isinstance(g, dict) and g.get("credential") == cid:
+            g["credential"] = ""
+    for c in data["connections"]:
+        if isinstance(c, dict) and c.get("credential") == cid:
+            c["credential"] = "custom"
+    return {}, True
+
+
+def store_set_group(data, args, now):
+    """set-group {name, credential?, settings?, applyToMembers?}: a group's credential set and
+    settings (only the keys it sets; Store.setGroup also loses the group's other keys, this keeps
+    them); applyToMembers: its connections follow it."""
+    _arg_names(args, ("name", "credential", "settings", "applyToMembers"), ("name",))
+    name = _arg_group(args, empty=False)
+    cred_id = _arg_id(args, "credential", empty=True) if args.get("credential") is not None else ""
+    settings = args.get("settings", {})
+    if not isinstance(settings, dict):
+        raise StoreRefused("settings is not an object")
+    for key in settings:
+        if key not in SETTING_KEYS:
+            raise StoreRefused(f"settings: {key} is not a setting a group takes")
+    _check_fields(settings, "settings", False)
+    apply = _arg_bool(args, "applyToMembers")
+    old = data["groups"].get(name)
+    entry = dict(old) if isinstance(old, dict) else {}
+    # What the group sets is what arrives; a setting this build does not know (a newer one's) stays.
+    unknown = {k: v for k, v in (entry.get("settings") or {}).items() if k not in SETTING_KEYS} \
+        if isinstance(entry.get("settings"), dict) else {}
+    entry.update(credential=cred_id, settings=dict(settings, **unknown), modified=now)
+    data["groups"][name] = entry
+    if apply:
+        for c in data["connections"]:
+            if not isinstance(c, dict) or c.get("group") != name:
+                continue
+            c["modified"] = now
+            for k in settings:
+                c.pop(k, None)
+            if cred_id:
+                c["credential"] = "inherit"
+                for k in ("username", "domain", "savePassword"):
+                    c.pop(k, None)
+    return {}, True
+
+
+def store_move_to_group(data, args, now):
+    """move-to-group {ids, name}: into a group ("" for none). {moved: [{id, name, host, credential}]}:
+    the ones that moved, as they are now."""
+    _arg_names(args, ("ids", "name"), ("ids", "name"))
+    ids, name = _arg_ids(args), _arg_group(args, empty=True)
+    moved = []
+    for c in data["connections"]:
+        if not isinstance(c, dict) or c.get("id") not in ids or (c.get("group") or "") == name:
+            continue
+        c["credential"] = store_credential_after_move(c, name, data)
+        c["group"] = name
+        c["modified"] = now
+        moved.append({k: c.get(k) for k in ("id", "name", "host", "credential") if k in c})
+    return {"moved": moved}, bool(moved)
+
+
+def store_create_group(data, args, now):
+    """create-group {name}: an empty group."""
+    _arg_names(args, ("name",), ("name",))
+    name = _arg_group(args)
+    if js_truthy(data["groups"].get(name)):
+        return {}, False
+    data["groups"][name] = {"credential": "", "settings": {}, "modified": now}
+    return {}, True
+
+
+def store_rename_group(data, args, now):
+    """rename-group {from, to}: settings and connections go with it; elsewhere it arrives as the old
+    group deleted and the new one made."""
+    _arg_names(args, ("from", "to"), ("from", "to"))
+    old, new = _arg_group(args, "from"), _arg_group(args, "to")
+    if old == new:
+        return {}, False
+    g = data["groups"].pop(old, None)
+    g = g if isinstance(g, dict) else {"credential": "", "settings": {}}
+    g["modified"] = now
+    data["groups"][new] = g
+    data["deletedGroups"][old] = now
+    for c in data["connections"]:
+        if isinstance(c, dict) and c.get("group") == old:
+            c["group"] = new
+            c["modified"] = now
+    return {}, True
+
+
+def store_delete_group(data, args, now):
+    """delete-group {name}: the connections stay, without a group (and its credentials). {count}: how many."""
+    _arg_names(args, ("name",), ("name",))
+    name = _arg_group(args)
+    count = 0
+    for c in data["connections"]:
+        if isinstance(c, dict) and c.get("group") == name:
+            c["credential"] = store_credential_after_move(c, "", data)
+            c["group"] = ""
+            c["modified"] = now
+            count += 1
+    data["groups"].pop(name, None)
+    data["deletedGroups"][name] = now
+    return {"count": count}, True
+
+
+def _quick_same(c, spec):
+    return (isinstance(c, dict) and isinstance(c.get("host"), str)
+            and c.get("protocol") == spec["protocol"] and c["host"].lower() == spec["host"].lower()
+            and c.get("port") == spec["port"] and (c.get("username") or "") == (spec.get("username") or ""))
+
+
+def store_quick_connect(data, args, now):
+    """quick-connect {spec: {protocol, host, port, username?, domain?, credential?, sshKey?}}: the
+    quick connection made before for the same server and user, or a new one, first in the list. {id}."""
+    _arg_names(args, ("spec",), ("spec",))
+    spec = args["spec"]
+    if not isinstance(spec, dict):
+        raise StoreRefused("spec is not an object")
+    for key in spec:
+        if key not in ("protocol", "host", "port", "username", "domain", "credential", "sshKey"):
+            raise StoreRefused(f"spec: unknown key {key}")
+    protocol = _arg_text(spec, "protocol", LIMITS["standard"], empty=False)
+    host = _arg_text(spec, "host", LIMITS["host"], empty=False)
+    port = spec.get("port")
+    if not isinstance(port, int) or isinstance(port, bool) or not 0 < port <= 65535:
+        raise StoreRefused("spec: port is not 1 to 65535")
+    text = lambda key, limit: _arg_text(spec, key, limit) if spec.get(key) is not None else ""
+    username, domain = text("username", LIMITS["user"]), text("domain", LIMITS["domain"])
+    credential, ssh_key = text("credential", LIMITS["standard"]), text("sshKey", LIMITS["path"])
+    s = {"protocol": protocol, "host": host, "port": port, "username": username}
+    found = [c for c in data["quick"] if _quick_same(c, s)]
+    entry = _clone(found[0]) if found else {
+        "id": store_new_id("q-", now, _taken_ids(data)), "protocol": protocol, "name": host, "host": host,
+        "port": port, "username": username, "domain": domain, "credential": "custom", "group": ""}
+    entry["credential"] = credential or "custom"
+    entry["sshKey"] = ssh_key
+    if domain:
+        entry["domain"] = domain
+    entry["used"] = now
+    rest = [c for c in data["quick"] if not _quick_same(c, s)]
+    data["quick"] = ([entry] + rest)[:STORE_QUICK_KEPT]
+    return {"id": entry["id"]}, True
+
+
+def store_save_quick(data, args, now):
+    """save-quick {id, connection?}: a quick connection kept as an ordinary one (it syncs from then
+    on); connection: the edited form of it. {id}: the new connection's."""
+    _arg_names(args, ("id", "connection"), ("id",))
+    qid = _arg_id(args)
+    q = next((c for c in data["quick"] if _same_id(c, qid)), None)
+    if q is None:
+        raise StoreRefused("no such quick connection")
+    edited = args.get("connection")
+    if edited is not None:
+        _check_connection(edited)
+    c = _clone(edited if js_truthy(edited) else q)
+    c.pop("used", None)
+    c.pop("quick", None)
+    c["id"] = ""
+    answer, _ = store_upsert(data, {"connection": c}, now)
+    data["quick"] = [x for x in data["quick"] if not _same_id(x, qid)]
+    return answer, True
+
+
+def store_forget_quick(data, args, now):
+    """forget-quick {id}"""
+    _arg_names(args, ("id",), ("id",))
+    qid = _arg_id(args)
+    data["quick"] = [c for c in data["quick"] if not _same_id(c, qid)]
+    return {}, True
+
+
+def store_set_ui(data, args, now):
+    """set-ui {key, value}: one entry of `ui`, window preferences; any other entry stays."""
+    _arg_names(args, ("key", "value"), ("key", "value"))
+    key = _arg_text(args, "key", LIMITS["standard"], empty=False)
+    data["ui"][key] = args["value"]
+    return {}, True
+
+
+STORE_OPS = {
+    "upsert": store_upsert, "duplicate": store_duplicate, "trash": store_trash, "restore": store_restore,
+    "purge": store_purge, "purge-old": store_purge_old, "touch": store_touch, "touch-groups": store_touch_groups,
+    "toggle-favourite": store_toggle_favourite, "set-not-this-computer": store_set_not_this_computer,
+    "upsert-credential": store_upsert_credential, "remove-credential": store_remove_credential,
+    "set-group": store_set_group, "create-group": store_create_group, "rename-group": store_rename_group,
+    "delete-group": store_delete_group, "move-to-group": store_move_to_group,
+    "quick-connect": store_quick_connect, "save-quick": store_save_quick, "forget-quick": store_forget_quick,
+    "set-ui": store_set_ui,
+}
+
+
+# -- the file: lock, read, write
+
+@contextlib.contextmanager
+def store_locked(path, wait=None):
+    """An exclusive lock for one edit: flock on <connections.json>.lock beside it, in the config
+    folder (made 0700). Opened without following a link and without blocking (a FIFO there would
+    hang), and only an ordinary file of this user's counts. Waits `wait` seconds for another edit."""
+    folder = os.path.dirname(path) or "."
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    try:
+        if os.stat(folder).st_uid == os.getuid():
+            os.chmod(folder, 0o700)  # only the user reads user names, hosts and domains
+    except OSError:
+        pass
+    try:
+        fd = os.open(path + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    except OSError as e:
+        raise StoreRefused("the lock file is a symlink" if e.errno == errno.ELOOP else f"no lock file: {e.strerror}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise StoreRefused("the lock file is not an ordinary file of this user's")
+        deadline = time.monotonic() + (STORE_LOCK_WAIT if wait is None else wait)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    raise StoreRefused("another edit holds the store") from None
+                time.sleep(0.005)
+        yield
+    finally:
+        os.close(fd)  # releases the lock
+
+
+def store_text(data):
+    """connections.json as the window writes it (Store.write), and every key it does not know after."""
+    out = {"version": STORE_VERSION}
+    for key in STORE_TOP_KEYS:
+        out[key] = data.get(key)
+    for key, value in data.items():
+        out.setdefault(key, value)
+    try:
+        raw = (json.dumps(out, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    except (UnicodeEncodeError, ValueError, RecursionError):
+        raise StoreRefused("the result is not text") from None
+    if len(raw) > SYNC_MAX_BYTES:
+        raise StoreRefused(f"the file would be larger than {SYNC_MAX_BYTES >> 20} MiB")
+    return raw
+
+
+def store_write(path, raw):
+    """The bytes into place: written whole beside the file (a new name, O_EXCL), fsynced, renamed.
+    Through a symlink (a dotfile manager's), never over it: the target is replaced and keeps its
+    mode; any other file is the user's alone (0600)."""
+    real = os.path.realpath(path)
+    mode = 0o600
+    if os.path.islink(path):
+        try:
+            mode = os.stat(real).st_mode & 0o777
+        except OSError:
+            pass
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(real) or ".", prefix="." + os.path.basename(real) + ".",
+                               suffix=".tmp")
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, real)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        dfd = os.open(os.path.dirname(real) or ".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
+def store_op(op, args, path=None):
+    """One edit of connections.json, under the lock: read it (refused if it does not read: nothing
+    is written over what the window refuses), apply the op, check the counts, write it. Returns the
+    answer, {"ok": true, …} or {"ok": false, "error"}."""
+    path = path or CONNECTIONS
+    try:
+        fn = STORE_OPS.get(op) if isinstance(op, str) else None
+        if fn is None:
+            raise StoreRefused(f"not a store op: {op}")
+        with store_locked(path):
+            try:
+                data = store_filled(read_store("connections", path)["data"])
+            except (OSError, ValueError) as e:
+                raise StoreRefused(f"connections.json not read, left as it is: {e}") from None
+            version = data.get("version")
+            if isinstance(version, _NUMBER) and not isinstance(version, bool) and version > STORE_VERSION:
+                raise StoreRefused("connections.json was written by a newer OMARemote, left as it is")
+            answer, write = fn(data, args, now_ms())
+            over = store_counts(data)
+            if over:
+                raise StoreRefused("OMARemote holds " + ", ".join(o.replace("more than ", "at most ") for o in over))
+            if write:
+                store_write(path, store_text(data))
+        return dict({"ok": True}, **answer)
+    except StoreRefused as e:
+        return {"ok": False, "error": str(e)}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+
+def store_command(op, stdin=None):
+    """`omaremote-session store <op>`: the op's arguments are one JSON object on stdin, at most
+    STORE_OP_MAX_BYTES. Prints the answer; the exit code is 0 for ok."""
+    stdin = stdin or sys.stdin.buffer
+    try:
+        raw = stdin.read(STORE_OP_MAX_BYTES + 1)
+        if len(raw) > STORE_OP_MAX_BYTES:
+            raise StoreRefused(f"the arguments are larger than {STORE_OP_MAX_BYTES >> 10} KiB")
+        args = parse_json(raw) if raw.strip() else {}
+        answer = store_op(op, args)
+    except StoreRefused as e:
+        answer = {"ok": False, "error": str(e)}
+    except ValueError as e:
+        answer = {"ok": False, "error": f"the arguments are not JSON: {e}"}
+    print(json.dumps(answer))
+    return 0 if answer["ok"] else 1
 
 
 # ---------------------------------------------------------------- keyring
@@ -5194,7 +6095,10 @@ def main(argv):
     if cmd == "system-name":
         print(system_name(load_raw()))
         return 0
-    if cmd == "read" and (len(rest) == 1 and rest[0] in ("connections", "favourites", "last-connected")
+    if cmd == "store" and len(rest) == 1:
+        limit_memory()
+        return store_command(rest[0])
+    if cmd == "read" and (len(rest) == 1 and rest[0] in ("connections", "favourites", "last-connected", "resolved")
                           or len(rest) == 2 and rest[0] == "log"):
         limit_memory()
         try:

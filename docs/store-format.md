@@ -128,5 +128,5 @@ place (`write_json_atomic`). `<system>` is `ui.sync.system`, else the host name,
 ## Known gaps
 
 - The window writes connections.json with a fixed list of top-level keys (ui/Store.qml `write`): a
-  top-level key it does not know is dropped. The backend keeps them. To be fixed when saving moves to
-  the backend.
+  top-level key it does not know is dropped. The backend (`store <op>`, `store_text`) keeps them. Gone
+  when the window saves through the backend.
