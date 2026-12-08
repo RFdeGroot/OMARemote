@@ -1,7 +1,7 @@
 # Maintainer: Roelof de Groot <roelofgroot@proton.me>
 pkgname=omaremote
-_tag=v0.11.0
-pkgver=0.11.0
+_tag=v0.11.1
+pkgver=0.11.1
 pkgrel=1
 pkgdesc="Keyboard-first remote desktop client (RDP, VNC, SSH) for Omarchy"
 arch=('x86_64' 'aarch64')
@@ -9,9 +9,11 @@ url="https://github.com/RFdeGroot/OMARemote"
 license=('MIT')
 depends=('omarchy' 'quickshell' 'hyprland' 'qt6-declarative' 'freerdp' 'libvncserver'
          'libxkbcommon' 'openssh' 'python' 'python-gobject' 'libsecret' 'coreutils' 'gnupg'
-         'wl-clipboard' 'ffmpeg' 'wayland' 'libva' 'libglvnd')
+         'wl-clipboard' 'ffmpeg' 'wayland' 'libva' 'libglvnd' 'fontconfig')
 makedepends=('git' 'cmake' 'ninja' 'pkgconf' 'wayland-protocols' 'qt6-shadertools' 'libdrm' 'curl' 'xz')
-optdepends=('libnotify: a desktop notification when a session started from the command line fails')
+optdepends=('libnotify: a desktop notification when a session started from the command line fails'
+            'pipewire-audio: a sound file for the terminal bell (pw-play)'
+            'libcanberra: the system sound for the terminal bell')
 options=('!debug')
 # libghostty-vt (Ghostty's terminal emulation, MIT) is linked into omaremote-ssh; it needs a newer
 # Zig than Arch has. Both are pinned here and in native/ghostty-vt/build.sh, which builds them
