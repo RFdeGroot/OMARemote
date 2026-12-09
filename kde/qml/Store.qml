@@ -2,6 +2,7 @@ pragma Singleton
 
 import QtQuick
 import DeskHatch
+import "js/Limits.js" as Limits
 
 // The saved connections, as the window shows them. It never writes connections.json: every edit is
 // `omaremote-session store <op>` (JSON on stdin), what is shown is `read resolved`. As ui/Store.qml:
@@ -14,6 +15,8 @@ QtObject {
 
     // Resolved connections (defaults, group and credential set applied), sorted by group then name.
     property var connections: []
+    // The connections as they are on disk (own values only), for what an editor must put back.
+    property var stored: []
     property var trash: []
     property var quick: []
     // A new connection per group ("" for none) as the editor starts it (see blankIn).
@@ -68,6 +71,77 @@ QtObject {
         return String(a.name || a.host || "").localeCompare(String(b.name || b.host || ""))
     }
 
+    function storedGet(id) {
+        for (let i = 0; i < stored.length; i++)
+            if (stored[i].id === id)
+                return stored[i]
+        return null
+    }
+
+    // A group's credential set and settings ("" and {} for none).
+    function group(name) {
+        const g = groupSettings[name || ""]
+        return { credential: g && g.credential ? g.credential : "", settings: g && g.settings ? g.settings : {} }
+    }
+
+    // A group of that name, other than `except`, whatever its case.
+    function groupExists(name, except) {
+        const want = name.trim().toLowerCase()
+        return groups.some(function (g) { return g !== except && g.toLowerCase() === want })
+    }
+
+    function membersOf(name) {
+        return connections.filter(function (c) { return c.group === name }).length
+    }
+
+    // Connections and groups that use a set, directly or through their group.
+    function credentialUsers(id) {
+        const out = { connections: 0, groups: 0 }
+        for (let i = 0; i < connections.length; i++)
+            if (connections[i].secretKind === "credential" && connections[i].secretId === id)
+                out.connections++
+        for (const name in groupSettings)
+            if (groupSettings[name].credential === id)
+                out.groups++
+        return out
+    }
+
+    // Why a group of that name cannot be made (the backend reads no file with more): "" if it can,
+    // or if it is there already.
+    function groupFull(name) {
+        if (name === "" || groups.indexOf(name) >= 0 || groupSettings[name] || groups.length < Limits.count.groups)
+            return ""
+        return qsTr("DeskHatch holds at most %1 groups").arg(Limits.count.groups)
+    }
+
+    function credentialsFull() {
+        return credentials.length < Limits.count.credentials ? ""
+            : qsTr("DeskHatch holds at most %1 credential sets").arg(Limits.count.credentials)
+    }
+
+    // Why c (a connection as an editor holds it) does not fit any more: "" if it fits.
+    function full(c) {
+        const isNew = !c.id || !storedGet(c.id)
+        if (isNew && stored.length >= Limits.count.connections)
+            return qsTr("DeskHatch holds at most %1 connections").arg(Limits.count.connections)
+        return groupFull(c.group || "") || (c.credential === "new" ? credentialsFull() : "")
+    }
+
+    // The credential a connection uses after moving into a group (or "" for none), to preview it
+    // in the editor: the same rule as credential_after_move in the backend, which applies it to a
+    // real move.
+    function credentialAfterMove(c, name) {
+        const mode = c.credential || "custom"
+        if (c.protocol === "ssh" || c.protocol === "gliff")
+            return mode
+        const groupSet = group(name).credential
+        if (groupSet && mode === "custom" && !c.username)
+            return "inherit"
+        if (!groupSet && mode === "inherit")
+            return "custom"
+        return mode
+    }
+
     function credentialLabel(cred) {
         if (!cred)
             return ""
@@ -90,8 +164,10 @@ QtObject {
         return c
     }
 
-    function run(op, args, done) {
-        root.queue = root.queue.concat([{ op: op, args: args || {}, done: done || null }])
+    // done(answer) once it went through and the window shows it; failed(text) when it did not
+    // (the `failed` signal says so too).
+    function run(op, args, done, failedCb) {
+        root.queue = root.queue.concat([{ op: op, args: args || {}, done: done || null, failedCb: failedCb || null }])
         next()
     }
 
@@ -111,12 +187,30 @@ QtObject {
                     root.waiting = root.waiting.concat([function () { job.done(answer) }])
             } else {
                 console.warn("store " + job.op + " failed: " + answer.error)
-                root.failed(answer.error || "the change was not saved")
+                const why = answer.error || "the change was not saved"
+                root.failed(why)
+                if (job.failedCb)
+                    job.failedCb(why)
             }
             if (root.queue.length > 0)
                 Qt.callLater(root.next)
             else
                 root.read()
+        })
+    }
+
+    // Deleting a group keeps its connections (in no group); done(count) with how many left it.
+    function deleteGroup(name, done) {
+        run("delete-group", { name: name }, function (answer) { if (done) done(answer.count || 0) })
+    }
+
+    // Deleting a credential set: the connections that used it ask when connecting, and its
+    // password leaves the keyring.
+    function deleteCredential(id, done) {
+        run("remove-credential", { id: id }, function () {
+            Secrets.clear("credential", id)
+            if (done)
+                done()
         })
     }
 
@@ -173,6 +267,7 @@ QtObject {
         for (const g in (answer.data.groups || {}))
             add(g)
         root.connections = list
+        root.stored = rows(answer.data.connections)
         root.trash = rows(answer.trash)
         root.quick = rows(answer.quick)
         root.blanks = answer.blank || {}

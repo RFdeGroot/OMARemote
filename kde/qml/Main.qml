@@ -479,6 +479,10 @@ QQC2.ApplicationWindow {
                     QQC2.SplitView.minimumWidth: Kirigami.Units.gridUnit * 8
                     filter: root.filter
                     onChosen: f => root.filter = f
+                    onNewGroupRequested: groupEditor.open("", false)
+                    onGroupEditRequested: (name, rename) => groupEditor.open(name, rename)
+                    onNewCredentialRequested: credentialEditor.open(null)
+                    onCredentialEditRequested: id => credentialEditor.open(Store.credential(id))
                 }
                 ConnectionList {
                     id: list
@@ -543,6 +547,19 @@ QQC2.ApplicationWindow {
                 }
             }
         }
+    }
+
+    GroupEditor {
+        id: groupEditor
+        transientParent: root
+        // Deleted or renamed away from under the filter: show everything.
+        onRenamed: (from, to) => { if (root.filter === "group:" + from) root.filter = "group:" + to }
+        onDeleted: name => { if (root.filter === "group:" + name) root.filter = "all" }
+    }
+
+    CredentialEditor {
+        id: credentialEditor
+        transientParent: root
     }
 
     Editor {

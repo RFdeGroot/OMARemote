@@ -19,8 +19,9 @@ public:
 	explicit Backend(QObject* parent = nullptr);
 	QString bin() const { return m_bin; }
 
-	// Runs `omaremote-session <args>`, writes `input` as JSON on stdin when it is not undefined
-	// (arguments never go on the command line), and calls done(answer, text, exitCode): `answer` is
+	// Runs `omaremote-session <args>`, writes `input` on stdin when it is not undefined: a string as
+	// it is (a password for `secret set`), anything else as JSON (arguments never go on the command
+	// line). Then calls done(answer, text, exitCode): `answer` is
 	// stdout as JSON, or null when it is not JSON (or there was none); exitCode -1 when the process
 	// did not start, crashed or was stopped after the deadline.
 	Q_INVOKABLE void call(const QStringList& args, const QJSValue& input, const QJSValue& done);

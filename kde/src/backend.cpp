@@ -85,7 +85,9 @@ void Backend::call(const QStringList& args, const QJSValue& input, const QJSValu
 	deadline->start(DEADLINE_MS);
 
 	process->start();
-	if (!input.isUndefined()) {
+	if (input.isString()) {
+		process->write(input.toString().toUtf8()); // `secret set` reads the password as it is
+	} else if (!input.isUndefined()) {
 		const QJsonDocument doc = QJsonDocument::fromVariant(input.toVariant());
 		process->write(doc.toJson(QJsonDocument::Compact));
 	}

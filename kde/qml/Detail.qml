@@ -32,6 +32,15 @@ QQC2.Control {
     readonly property var sessions: { Sessions.sessions; return connection ? Sessions.forConnection(connection.id) : [] }
     readonly property bool running: sessions.some(s => Sessions.isActive(s))
 
+    // The keyring is asked, not the file: a password is "saved" only when it is there.
+    readonly property bool passwordStored: !!connection && !!connection.savePassword
+        && Secrets.stored(connection.secretKind, connection.secretId) === true
+    function askKeyring() {
+        if (connection && connection.savePassword && connection.secretId && !ssh)
+            Secrets.check(connection.secretKind, connection.secretId)
+    }
+    onConnectionChanged: askKeyring()
+
     function protocolIcon(p) {
         return p === "ssh" ? "utilities-terminal" : p === "vnc" ? "krdc" : p === "gliff" ? "video-display" : "computer"
     }
@@ -276,7 +285,7 @@ QQC2.Control {
                 Fact {
                     label: root.ssh ? qsTr("Sign in") : qsTr("Password")
                     value: !root.connection ? "" : root.ssh ? qsTr("Keys and ssh-agent; ssh asks for anything else")
-                         : root.connection.savePassword ? qsTr("Saved in the keyring") : qsTr("Asks when connecting")
+                         : root.passwordStored ? qsTr("Saved in the keyring") : qsTr("Asks when connecting")
                 }
                 Fact {
                     readonly property bool terminal: !!root.connection && root.connection.protocol === "ssh"

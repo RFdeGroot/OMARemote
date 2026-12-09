@@ -14,6 +14,11 @@ QQC2.Control {
 
     property string filter: "all"
     signal chosen(string f)
+    // The editors live in the window; the sidebar asks for them.
+    signal newGroupRequested()
+    signal groupEditRequested(string name, bool rename)
+    signal newCredentialRequested()
+    signal credentialEditRequested(string id)
 
     // How many connections a filter shows (quick ones count where they show: Recent and Active).
     function countOf(f) {
@@ -46,14 +51,21 @@ QQC2.Control {
         property int count: -1
         // The group has settings or a credential set of its own.
         property bool configured: false
-        // Not built yet: shown so the panel has its final shape.
-        property bool later: false
+        // A row that does something (makes a new group) instead of choosing a filter.
+        property bool isAction: false
+        // A group or credential set that can be edited: a configure button and a context menu.
+        property bool editable: false
+        signal invoked()
+        signal configure()
+        signal contextMenu()
         width: parent ? parent.width : 0
         highlighted: root.filter === target
-        enabled: !later
-        QQC2.ToolTip.text: qsTr("Later")
-        QQC2.ToolTip.visible: later && hovered
-        onClicked: root.chosen(target)
+        onClicked: isAction ? invoked() : root.chosen(target)
+        TapHandler {
+            acceptedButtons: Qt.RightButton
+            enabled: place.editable
+            onTapped: place.contextMenu()
+        }
         contentItem: RowLayout {
             spacing: Kirigami.Units.smallSpacing
             Kirigami.Icon {
@@ -66,12 +78,17 @@ QQC2.Control {
                 elide: Text.ElideRight
                 Layout.fillWidth: true
             }
-            Kirigami.Icon {
-                visible: place.configured
-                source: "configure"
-                Layout.preferredWidth: Kirigami.Units.iconSizes.small
-                Layout.preferredHeight: Kirigami.Units.iconSizes.small
-                opacity: 0.6
+            QQC2.ToolButton {
+                visible: place.editable && (place.configured || place.hovered)
+                icon.name: "configure"
+                display: QQC2.AbstractButton.IconOnly
+                flat: true
+                Layout.preferredWidth: Kirigami.Units.iconSizes.small + Kirigami.Units.smallSpacing * 2
+                Layout.preferredHeight: Kirigami.Units.iconSizes.small + Kirigami.Units.smallSpacing * 2
+                opacity: place.configured ? 0.8 : 0.6
+                QQC2.ToolTip.text: qsTr("Edit")
+                QQC2.ToolTip.visible: hovered
+                onClicked: place.configure()
             }
             QQC2.Label {
                 visible: place.count >= 0
@@ -123,14 +140,18 @@ QQC2.Control {
                     required property string modelData
                     Layout.fillWidth: true
                     target: "group:" + modelData; text: modelData; icon.name: "folder"
+                    editable: true
+                    onConfigure: root.groupEditRequested(modelData, false)
+                    onContextMenu: { groupMenu.name = modelData; groupMenu.popup() }
                     configured: { const g = Store.groupSettings[modelData]; return !!g && (!!g.credential || Object.keys(g.settings || {}).length > 0) }
                     count: { Store.connections; return root.countOf(target) }
                 }
             }
             Place {
                 Layout.fillWidth: true
-                later: true
+                isAction: true
                 target: "new-group"; text: qsTr("New Group"); icon.name: "list-add"
+                onInvoked: root.newGroupRequested()
             }
             Place {
                 Layout.fillWidth: true
@@ -149,14 +170,76 @@ QQC2.Control {
                     target: "credential:" + modelData.id
                     text: Store.credentialLabel(modelData)
                     icon.name: "dialog-password"
+                    editable: true
+                    onConfigure: root.credentialEditRequested(modelData.id)
+                    onContextMenu: { credMenu.cid = modelData.id; credMenu.popup() }
                     count: { Store.connections; return root.countOf(target) }
                 }
             }
             Place {
                 Layout.fillWidth: true
-                later: true
+                isAction: true
                 target: "new-credential"; text: qsTr("New Credential Set"); icon.name: "list-add"
+                onInvoked: root.newCredentialRequested()
             }
+        }
+    }
+
+    QQC2.Menu {
+        id: groupMenu
+        property string name: ""
+        QQC2.MenuItem { icon.name: "document-edit"; text: qsTr("Edit Group…"); onTriggered: root.groupEditRequested(groupMenu.name, false) }
+        QQC2.MenuItem { icon.name: "edit-rename"; text: qsTr("Rename…"); onTriggered: root.groupEditRequested(groupMenu.name, true) }
+        QQC2.MenuSeparator {}
+        QQC2.MenuItem {
+            icon.name: "edit-delete"
+            text: qsTr("Delete…")
+            onTriggered: { deleteGroupDialog.name = groupMenu.name; deleteGroupDialog.open() }
+        }
+    }
+
+    QQC2.Menu {
+        id: credMenu
+        property string cid: ""
+        QQC2.MenuItem { icon.name: "document-edit"; text: qsTr("Edit…"); onTriggered: root.credentialEditRequested(credMenu.cid) }
+        QQC2.MenuSeparator {}
+        QQC2.MenuItem {
+            icon.name: "edit-delete"
+            text: qsTr("Delete…")
+            onTriggered: { deleteCredentialDialog.cid = credMenu.cid; deleteCredentialDialog.open() }
+        }
+    }
+
+    Kirigami.PromptDialog {
+        id: deleteGroupDialog
+        property string name: ""
+        readonly property int members: { Store.connections; return Store.membersOf(name) }
+        title: qsTr("Delete group \"%1\"?").arg(name)
+        subtitle: members > 0 ? qsTr("Its %n connection(s) stay, without a group.", "", members) : qsTr("The group has no connections.")
+        standardButtons: Kirigami.Dialog.Ok | Kirigami.Dialog.Cancel
+        onAccepted: {
+            const gone = name
+            Store.deleteGroup(gone, function () {
+                if (root.filter === "group:" + gone)
+                    root.chosen("all")
+            })
+        }
+    }
+
+    Kirigami.PromptDialog {
+        id: deleteCredentialDialog
+        property string cid: ""
+        readonly property var users: { Store.connections; Store.groupSettings; return Store.credentialUsers(cid) }
+        title: qsTr("Delete \"%1\"?").arg(Store.credentialLabel(Store.credential(cid)))
+        subtitle: users.connections || users.groups ? qsTr("Its connections will ask for credentials. Its password leaves the keyring.")
+                                                   : qsTr("Its password leaves the keyring.")
+        standardButtons: Kirigami.Dialog.Ok | Kirigami.Dialog.Cancel
+        onAccepted: {
+            const gone = cid
+            Store.deleteCredential(gone, function () {
+                if (root.filter === "credential:" + gone)
+                    root.chosen("all")
+            })
         }
     }
 }
