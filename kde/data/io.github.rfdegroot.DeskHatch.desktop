@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=DeskHatch
+GenericName=Remote Desktop Client
+Comment=Connect to remote desktops and servers over RDP, VNC and SSH
+Exec=deskhatch
+Icon=io.github.rfdegroot.DeskHatch
+Terminal=false
+Categories=Network;RemoteAccess;Qt;KDE;
+Keywords=remote;desktop;rdp;vnc;ssh;terminal;connection;
+StartupWMClass=io.github.rfdegroot.DeskHatch

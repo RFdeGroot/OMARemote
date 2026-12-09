@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48">
+ <defs>
+  <linearGradient id="tl" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4cb8f0"/><stop offset="1" stop-color="#1b86d8"/></linearGradient>
+  <linearGradient id="rg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fcfcfc"/><stop offset="1" stop-color="#c9ced2"/></linearGradient>
+  <linearGradient id="hl" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#14202b"/><stop offset="1" stop-color="#1d4d73"/></linearGradient>
+ </defs>
+ <rect x="5" y="43" width="38" height="2" rx="1" fill="#000" opacity=".18"/>
+ <rect x="4" y="4" width="40" height="39" rx="7" fill="url(#tl)"/>
+ <rect x="4" y="4" width="40" height="2" rx="1" fill="#fff" opacity=".25"/>
+ <circle cx="24" cy="23.5" r="15" fill="url(#rg)"/>
+ <circle cx="24" cy="23.5" r="11.5" fill="url(#hl)"/>
+ <rect x="23" y="8.5" width="2" height="3" fill="#aeb4b8"/>
+ <rect x="23" y="35.5" width="2" height="3" fill="#aeb4b8"/>
+ <rect x="8.5" y="22.5" width="3" height="2" fill="#aeb4b8"/>
+ <rect x="36.5" y="22.5" width="3" height="2" fill="#aeb4b8"/>
+ <rect x="17" y="17" width="14" height="9" rx="1.5" fill="#3daee9"/>
+ <rect x="17" y="17" width="14" height="1.5" fill="#fff" opacity=".4"/>
+ <rect x="22" y="26" width="4" height="2" fill="#eff0f1"/>
+ <rect x="19.5" y="28" width="9" height="1.5" rx=".75" fill="#eff0f1"/>
+</svg>

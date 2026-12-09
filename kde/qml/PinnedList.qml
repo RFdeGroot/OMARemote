@@ -5,6 +5,7 @@ import QtQuick.Controls as QQC2
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import DeskHatch
+import "js/Icons.js" as Icons
 
 // The connections list docked beside the session tabs while pinned: running sessions under Active,
 // the rest under their groups. The session area gives up this width.
@@ -16,10 +17,6 @@ QQC2.Control {
     // A click on a running connection switches to its tab; any other connects.
     signal switchRequested(string id)
     signal connectRequested(string id)
-
-    function protocolIcon(p) {
-        return p === "ssh" ? "utilities-terminal" : p === "vnc" ? "krdc" : p === "gliff" ? "video-display" : "computer"
-    }
 
     // [{title, connections}]: Active first, then each group, then those without one.
     readonly property var sections: {
@@ -90,7 +87,7 @@ QQC2.Control {
                             Layout.fillWidth: true
                             highlighted: modelData.id === root.currentConnection
                             text: modelData.name || modelData.host
-                            icon.name: root.protocolIcon(modelData.protocol)
+                            icon.name: Icons.protocol(modelData.protocol)
                             onClicked: running ? root.switchRequested(modelData.id) : root.connectRequested(modelData.id)
                             contentItem: RowLayout {
                                 spacing: Kirigami.Units.smallSpacing

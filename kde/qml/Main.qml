@@ -8,6 +8,7 @@ import QtCore
 import org.kde.kirigami as Kirigami
 import OMARemote
 import DeskHatch
+import "js/Icons.js" as Icons
 
 QQC2.ApplicationWindow {
     id: root
@@ -53,10 +54,6 @@ QQC2.ApplicationWindow {
     readonly property var shownTab: tabs.currentIndex > 0 ? sessionRepeater.itemAt(tabs.currentIndex - 1) : null
     // While the remote computer has the keyboard it gets every key: no app shortcut fires.
     readonly property bool keysToRemote: !!shownTab && shownTab.hasFocus
-
-    function protocolIcon(p) {
-        return p === "ssh" ? "utilities-terminal" : p === "vnc" ? "krdc" : p === "gliff" ? "video-display" : "computer"
-    }
 
     // ---------------------------------------------------------------- sessions in tabs
     function launch(id, replace) {
@@ -429,7 +426,7 @@ QQC2.ApplicationWindow {
                     readonly property var session: Sessions.get(modelData)
                     width: implicitWidth + close.width
                     text: session ? session.name : ""
-                    icon.name: root.protocolIcon(session ? session.protocol : "")
+                    icon.name: Icons.protocol(session ? session.protocol : "")
                     rightPadding: close.width + Kirigami.Units.smallSpacing
                     // A green dot while the session is up, amber while it connects.
                     Rectangle {

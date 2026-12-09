@@ -6,6 +6,7 @@ import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import DeskHatch
 import "js/Format.js" as Format
+import "js/Icons.js" as Icons
 
 // The right pane: the selected connection, how to start it, its sessions and its facts.
 // It only reports what the user asked for; Main does it.
@@ -40,10 +41,6 @@ QQC2.Control {
             Secrets.check(connection.secretKind, connection.secretId)
     }
     onConnectionChanged: askKeyring()
-
-    function protocolIcon(p) {
-        return p === "ssh" ? "utilities-terminal" : p === "vnc" ? "krdc" : p === "gliff" ? "video-display" : "computer"
-    }
 
     function account(c) {
         if (c.protocol === "ssh" || c.protocol === "gliff")
@@ -101,7 +98,7 @@ QQC2.Control {
                         color: Qt.alpha(Kirigami.Theme.highlightColor, 0.18)
                         Kirigami.Icon {
                             anchors.centerIn: parent
-                            source: root.connection ? root.protocolIcon(root.connection.protocol) : ""
+                            source: root.connection ? Icons.protocol(root.connection.protocol) : ""
                             width: Kirigami.Units.iconSizes.large
                             height: width
                         }

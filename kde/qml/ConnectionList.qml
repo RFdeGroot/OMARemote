@@ -6,6 +6,7 @@ import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import DeskHatch
 import "js/Format.js" as Format
+import "js/Icons.js" as Icons
 
 // The middle pane: search and the connections of the chosen place. It only reports what the user
 // asked for; Main does it. The sort and what each filter shows follow ui/Body.qml.
@@ -30,10 +31,6 @@ QQC2.Control {
     signal purgeRequested(string id)
     // The selection is not in this list (a new or duplicated connection): show everything.
     signal showAllRequested()
-
-    function protocolIcon(p) {
-        return p === "ssh" ? "utilities-terminal" : p === "vnc" ? "krdc" : p === "gliff" ? "video-display" : "computer"
-    }
 
     function focusList() {
         list.forceActiveFocus()
@@ -244,7 +241,7 @@ QQC2.Control {
                     contentItem: RowLayout {
                         spacing: Kirigami.Units.largeSpacing
                         Kirigami.Icon {
-                            source: root.protocolIcon(row.protocol)
+                            source: Icons.protocol(row.protocol)
                             Layout.preferredWidth: Kirigami.Units.iconSizes.medium
                             Layout.preferredHeight: Kirigami.Units.iconSizes.medium
                         }

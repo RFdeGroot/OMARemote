@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.rfdegroot.DeskHatch</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>DeskHatch</name>
+  <summary>Connect to remote desktops and servers over RDP, VNC and SSH</summary>
+  <developer id="io.github.rfdegroot">
+    <name>Roelof de Groot</name>
+  </developer>
+  <description>
+    <p>DeskHatch is a remote desktop client for KDE Plasma. It opens RDP and VNC desktops, SSH terminals and Gliff sessions in tabs, with saved connections, groups and shared credential sets. Passwords are kept in the Secret Service (KWallet).</p>
+    <p>It is the KDE front end of OMARemote and shares its session core and its settings format.</p>
+  </description>
+  <launchable type="desktop-id">io.github.rfdegroot.DeskHatch.desktop</launchable>
+  <url type="homepage">https://github.com/RFdeGroot/OMARemote</url>
+  <url type="bugtracker">https://github.com/RFdeGroot/OMARemote/issues</url>
+  <categories>
+    <category>Network</category>
+    <category>RemoteAccess</category>
+  </categories>
+  <provides>
+    <binary>deskhatch</binary>
+  </provides>
+  <requires>
+    <display_length compare="ge">768</display_length>
+  </requires>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-09" type="development">
+      <description>
+        <p>Development version.</p>
+      </description>
+    </release>
+  </releases>
+</component>

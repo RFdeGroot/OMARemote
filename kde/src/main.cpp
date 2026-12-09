@@ -16,7 +16,7 @@ int main(int argc, char* argv[])
 	app.setApplicationDisplayName(QStringLiteral("DeskHatch"));
 	app.setOrganizationDomain(QStringLiteral("rfdegroot.github.io"));
 	app.setDesktopFileName(QStringLiteral("io.github.rfdegroot.DeskHatch"));
-	app.setWindowIcon(QIcon::fromTheme(QStringLiteral("io.github.rfdegroot.DeskHatch"), QIcon::fromTheme(QStringLiteral("krdc"))));
+	app.setWindowIcon(QIcon::fromTheme(QStringLiteral("io.github.rfdegroot.DeskHatch"), QIcon(QStringLiteral(":/icons/io.github.rfdegroot.DeskHatch.svg"))));
 	// The Plasma look (Breeze controls, live colours) unless the user picked another style.
 	if (qEnvironmentVariableIsEmpty("QT_QUICK_CONTROLS_STYLE"))
 		QQuickStyle::setStyle(QStringLiteral("org.kde.desktop"));

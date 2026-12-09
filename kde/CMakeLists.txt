@@ -33,11 +33,19 @@ qt_add_qml_module(deskhatch
     qml/GroupEditor.qml
     qml/CredentialEditor.qml
     qml/Choice.qml
+    qml/js/Icons.js
     ${SHARED_JS}
 )
+# The window icon's fallback, as :/icons/io.github.rfdegroot.DeskHatch.svg.
+qt_add_resources(deskhatch icons PREFIX "/icons" BASE data/icons
+  FILES data/icons/io.github.rfdegroot.DeskHatch.svg)
 target_link_libraries(deskhatch PRIVATE Qt6::Gui Qt6::Widgets Qt6::Quick Qt6::QuickControls2)
 # The generated type registration includes <backend.h>.
 target_include_directories(deskhatch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(deskhatch PRIVATE -Wall -Wextra)
 
-install(TARGETS deskhatch RUNTIME DESTINATION bin)
+include(GNUInstallDirs)
+install(TARGETS deskhatch RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES data/io.github.rfdegroot.DeskHatch.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(FILES data/io.github.rfdegroot.DeskHatch.metainfo.xml DESTINATION ${CMAKE_INSTALL_DATADIR}/metainfo)
+install(FILES data/icons/io.github.rfdegroot.DeskHatch.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
