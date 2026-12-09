@@ -148,6 +148,24 @@ QQC2.ApplicationWindow {
         function onFailed(text) { root.notice = text }
     }
 
+    // What the last sync round said, once: shown for a few seconds (an error stays until closed).
+    property string syncNotice: ""
+    property bool syncNoticeError: false
+    Connections {
+        target: Sync
+        function onNotice(text, isError) {
+            root.syncNotice = text
+            root.syncNoticeError = isError
+            if (!isError)
+                syncNoticeTimer.restart()
+        }
+        function onPendingChanged() { if (Sync.pending) deletionDialog.open() }
+        function onPendingAddressChanged() { if (Sync.pendingAddress.length > 0) addressDialog.open() }
+    }
+    Timer { id: syncNoticeTimer; interval: 8000; onTriggered: root.syncNotice = "" }
+    // A merge never lands under someone's typing.
+    Binding { target: Sync; property: "paused"; value: editor.visible || groupEditor.visible || credentialEditor.visible }
+
     // ---------------------------------------------------------------- connection actions
     function duplicate(id) {
         Store.run("duplicate", { id: id }, answer => { root.selectedId = answer.id })
@@ -186,6 +204,7 @@ QQC2.ApplicationWindow {
 
     // ---------------------------------------------------------------- shortcuts
     // Only while focus is outside the remote picture.
+    Shortcut { enabled: !root.keysToRemote; sequences: [StandardKey.Preferences, "Ctrl+,"]; onActivated: settings.open() }
     Shortcut { enabled: !root.keysToRemote; sequences: [StandardKey.New]; onActivated: editor.open(null, root.current ? root.current.group : "") }
     Shortcut { enabled: !root.keysToRemote; sequences: ["F2", "Ctrl+E"]; onActivated: if (root.current) editor.open(root.current) }
     Shortcut { enabled: !root.keysToRemote; sequences: [StandardKey.Find]; onActivated: { root.showList(); searchField.forceActiveFocus() } }
@@ -241,6 +260,56 @@ QQC2.ApplicationWindow {
         title: qsTr("About DeskHatch")
         subtitle: qsTr("The KDE front end of OMARemote: remote desktops over RDP, VNC, SSH and Gliff.")
         standardButtons: Kirigami.Dialog.Close
+    }
+
+    // A file from another system would move many connections to Recently Deleted.
+    Kirigami.PromptDialog {
+        id: deletionDialog
+        readonly property var p: Sync.pending
+        readonly property var names: p && p.names ? p.names : []
+        title: p ? qsTr("%1 would move %2 connections to Recently Deleted").arg(p.system).arg(p.ids ? p.ids.length : names.length) : ""
+        subtitle: names.slice(0, 10).join("\n") + (names.length > 10 ? "\n" + qsTr("and %1 more").arg(names.length - 10) : "")
+        standardButtons: Kirigami.Dialog.NoButton
+        property bool answered: false
+        onOpened: answered = false
+        customFooterActions: [
+            Kirigami.Action {
+                text: qsTr("Move Them")
+                icon.name: "edit-delete"
+                onTriggered: { deletionDialog.answered = true; deletionDialog.close(); Sync.confirmPending(true) }
+            },
+            Kirigami.Action {
+                text: qsTr("Keep Them")
+                icon.name: "dialog-ok"
+                onTriggered: { deletionDialog.answered = true; deletionDialog.close(); Sync.confirmPending(false) }
+            }
+        ]
+        onClosed: if (!answered) Sync.dismiss()
+    }
+
+    // A file from another system points connections that sign in here somewhere else.
+    Kirigami.PromptDialog {
+        id: addressDialog
+        readonly property var changes: Sync.pendingAddress
+        title: changes.length > 0 ? qsTr("%1 changed where %2 connections point").arg(changes[0].system).arg(changes.length) : ""
+        subtitle: changes.slice(0, 8).map(x => (x.name || x.id) + ": " + x.from + " → " + x.to).join("\n")
+                  + (changes.length > 8 ? "\n" + qsTr("and %1 more").arg(changes.length - 8) : "")
+        standardButtons: Kirigami.Dialog.NoButton
+        property bool answered: false
+        onOpened: answered = false
+        customFooterActions: [
+            Kirigami.Action {
+                text: qsTr("Accept")
+                icon.name: "dialog-ok"
+                onTriggered: { addressDialog.answered = true; addressDialog.close(); Sync.confirmAddress(true) }
+            },
+            Kirigami.Action {
+                text: qsTr("Keep Mine")
+                icon.name: "dialog-cancel"
+                onTriggered: { addressDialog.answered = true; addressDialog.close(); Sync.confirmAddress(false) }
+            }
+        ]
+        onClosed: if (!answered) Sync.dismiss()
     }
 
     function askPurge(id) {
@@ -349,9 +418,8 @@ QQC2.ApplicationWindow {
                     // Not built yet: shown so the menu has its final shape.
                     QQC2.MenuItem { enabled: false; icon.name: "document-import"; text: qsTr("Import Connections… (later)") }
                     QQC2.MenuItem { enabled: false; icon.name: "document-export"; text: qsTr("Export Connections… (later)") }
-                    QQC2.MenuItem { enabled: false; icon.name: "folder-sync"; text: qsTr("Sync Folder… (later)") }
                     QQC2.MenuSeparator {}
-                    QQC2.MenuItem { enabled: false; icon.name: "configure"; text: qsTr("Configure DeskHatch… (later)") }
+                    QQC2.MenuItem { icon.name: "configure"; text: qsTr("Settings…"); onTriggered: settings.open() }
                     QQC2.MenuSeparator {}
                     QQC2.MenuItem { icon.name: "help-about"; text: qsTr("About DeskHatch"); onTriggered: aboutDialog.open() }
                 }
@@ -369,6 +437,18 @@ QQC2.ApplicationWindow {
             anchors.left: parent.left
             anchors.leftMargin: Kirigami.Units.smallSpacing
             text: Store.connections.length === 1 ? qsTr("1 connection") : qsTr("%1 connections").arg(Store.connections.length)
+            font: Kirigami.Theme.smallFont
+            opacity: 0.7
+        }
+        QQC2.Label {
+            visible: Sync.enabled
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.right: parent.right
+            anchors.rightMargin: Kirigami.Units.smallSpacing
+            text: Sync.busy ? qsTr("Syncing…")
+                  : Sync.lastError !== "" ? qsTr("Sync failed")
+                  : Sync.lastSync ? qsTr("Synced %1").arg(Qt.formatTime(new Date(Sync.lastSync), Locale.ShortFormat)) : ""
+            color: Sync.lastError !== "" ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.textColor
             font: Kirigami.Theme.smallFont
             opacity: 0.7
         }
@@ -408,6 +488,14 @@ QQC2.ApplicationWindow {
             text: qsTr("Not saved: %1").arg(root.notice)
             showCloseButton: true
             onVisibleChanged: if (!visible) root.notice = ""
+        }
+        Kirigami.InlineMessage {
+            Layout.fillWidth: true
+            visible: root.syncNotice !== ""
+            type: root.syncNoticeError ? Kirigami.MessageType.Warning : Kirigami.MessageType.Positive
+            text: root.syncNotice
+            showCloseButton: true
+            onVisibleChanged: if (!visible) root.syncNotice = ""
         }
         QQC2.TabBar {
             id: tabs
@@ -556,6 +644,11 @@ QQC2.ApplicationWindow {
 
     CredentialEditor {
         id: credentialEditor
+        transientParent: root
+    }
+
+    SettingsDialog {
+        id: settings
         transientParent: root
     }
 

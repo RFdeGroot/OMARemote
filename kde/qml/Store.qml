@@ -32,6 +32,12 @@ QtObject {
 
     // An edit failed: the text to show.
     signal failed(string text)
+    // An edit that travels to the other systems went through: Sync follows it with a round.
+    signal edited()
+    // Ops whose result is synced (not purge, quick, credential sets, ui, set-not-this-computer).
+    readonly property var syncedOps: ["upsert", "duplicate", "trash", "restore", "touch", "touch-groups",
+        "toggle-favourite", "set-group", "create-group", "rename-group",
+        "delete-group", "move-to-group", "save-quick"]
 
     property string configDir: ""
     property var queue: []
@@ -183,6 +189,8 @@ QtObject {
             root.running = false
             root.epoch++
             if (answer.ok === true && code === 0) {
+                if (root.syncedOps.indexOf(job.op) >= 0)
+                    root.edited()
                 if (job.done)
                     root.waiting = root.waiting.concat([function () { job.done(answer) }])
             } else {

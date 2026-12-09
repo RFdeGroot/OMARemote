@@ -12,7 +12,7 @@ qt_add_executable(deskhatch src/main.cpp src/backend.cpp src/backend.h)
 set(SHARED_JS ${CMAKE_CURRENT_SOURCE_DIR}/../ui/js/Format.js ${CMAKE_CURRENT_SOURCE_DIR}/../ui/js/Limits.js)
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/../ui/js/Format.js PROPERTIES QT_RESOURCE_ALIAS qml/js/Format.js)
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/../ui/js/Limits.js PROPERTIES QT_RESOURCE_ALIAS qml/js/Limits.js)
-set_source_files_properties(qml/Store.qml qml/Sessions.qml qml/Secrets.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
+set_source_files_properties(qml/Store.qml qml/Sessions.qml qml/Secrets.qml qml/Sync.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 
 qt_add_qml_module(deskhatch
   URI DeskHatch
@@ -22,6 +22,8 @@ qt_add_qml_module(deskhatch
     qml/Store.qml
     qml/Sessions.qml
     qml/Secrets.qml
+    qml/Sync.qml
+    qml/SettingsDialog.qml
     qml/PlacesSidebar.qml
     qml/ConnectionList.qml
     qml/Detail.qml

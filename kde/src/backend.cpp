@@ -1,8 +1,10 @@
 #include "backend.h"
 
+#include <QDir>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QStandardPaths>
 
 namespace {
@@ -27,12 +29,24 @@ Backend::Backend(QObject* parent) : QObject(parent)
 
 void Backend::call(const QStringList& args, const QJSValue& input, const QJSValue& done)
 {
+	call(args, input, done, QJSValue(QJSValue::UndefinedValue));
+}
+
+void Backend::call(const QStringList& args, const QJSValue& input, const QJSValue& done, const QJSValue& env)
+{
 	auto* process = new QProcess(this);
 	auto* deadline = new QTimer(process);
 	auto* out = new QByteArray;
 	auto* cut = new bool(false);
 	process->setProgram(m_bin);
 	process->setArguments(args);
+	if (env.isObject()) {
+		QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+		const QVariantMap extra = env.toVariant().toMap();
+		for (auto it = extra.constBegin(); it != extra.constEnd(); ++it)
+			environment.insert(it.key(), it.value().toString());
+		process->setProcessEnvironment(environment);
+	}
 	process->setProcessChannelMode(QProcess::SeparateChannels);
 	process->setStandardErrorFile(QProcess::nullDevice());
 
@@ -134,4 +148,83 @@ void FileWatch::rearm()
 {
 	if (!m_path.isEmpty() && !m_watcher.files().contains(m_path) && QFileInfo::exists(m_path))
 		m_watcher.addPath(m_path);
+}
+
+FolderPoll::FolderPoll(QObject* parent) : QObject(parent)
+{
+	m_timer.setInterval(30000);
+	connect(&m_timer, &QTimer::timeout, this, &FolderPoll::scan);
+	m_settle.setSingleShot(true);
+	m_settle.setInterval(300);
+	connect(&m_settle, &QTimer::timeout, this, &FolderPoll::scan);
+	connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { m_settle.start(); });
+}
+
+void FolderPoll::setFolder(const QString& folder)
+{
+	if (folder == m_folder)
+		return;
+	m_folder = folder;
+	rearm();
+	emit folderChanged();
+}
+
+void FolderPoll::setIgnore(const QString& ignore)
+{
+	if (ignore == m_ignore)
+		return;
+	m_ignore = ignore;
+	emit ignoreChanged();
+}
+
+void FolderPoll::setInterval(int ms)
+{
+	ms = qMax(1000, ms);
+	if (ms == m_timer.interval())
+		return;
+	m_timer.setInterval(ms);
+	emit intervalChanged();
+}
+
+void FolderPoll::setActive(bool active)
+{
+	if (active == m_active)
+		return;
+	m_active = active;
+	rearm();
+	emit activeChanged();
+}
+
+// A new folder or a switch on starts over: the first look only records.
+void FolderPoll::rearm()
+{
+	if (!m_watcher.directories().isEmpty())
+		m_watcher.removePaths(m_watcher.directories());
+	m_timer.stop();
+	m_settle.stop();
+	m_seen = false;
+	m_last.clear();
+	if (!m_active || m_folder.isEmpty())
+		return;
+	m_watcher.addPath(m_folder);
+	m_timer.start();
+	scan();
+}
+
+void FolderPoll::scan()
+{
+	if (!m_active || m_folder.isEmpty())
+		return;
+	QStringList now;
+	const QFileInfoList files = QDir(m_folder).entryInfoList({QStringLiteral("*.omaremote.json")}, QDir::Files, QDir::Name);
+	for (const QFileInfo& f : files) {
+		if (f.fileName() == m_ignore)
+			continue;
+		now << f.fileName() + QLatin1Char('|') + QString::number(f.lastModified().toMSecsSinceEpoch()) + QLatin1Char('|') + QString::number(f.size());
+	}
+	const bool differs = m_seen && now != m_last;
+	m_seen = true;
+	m_last = now;
+	if (differs)
+		emit changed();
 }
