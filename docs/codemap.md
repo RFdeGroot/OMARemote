@@ -23,8 +23,8 @@ Sections, in order (`# ------- <name>` lines):
 | Section | What |
 | --- | --- |
 | store | `read_store` (`read`: bounded, for the window and the plugin; counts `STORE_MAX_*`, `store_counts`), `load_data`, `load_connections` (saved + quick), `resolve` (group inheritance), `mark_connected` |
-| store edits | `store_op` (`store <op>`: lock on `connections.json.lock`, `read_store`, one of `STORE_OPS`, `store_counts`, `store_text` (allow_nan off, then read back through the reader's own checks) + `store_write`: atomic, 0600, through a symlink that points at a file; `store_sweep` removes stale `.connections.json.*.tmp`), the ops `store_*` (Store.qml's functions, mirrored: `js_*` helpers for what JavaScript does with a value), `store_resolve`/`store_resolved` (`read resolved`), `store_command` (stdin: `STORE_OP_MAX_BYTES`, `STORE_STDIN_WAIT`, finite numbers only) |
-| export, import and sync | `portable`, `merge` (guards: `LOCAL_KEYS`, `ADDRESS_KEYS`, `_signs_in_here`, tombstones), `HOST_RE`, `ID_RE`; budgets of a round: `SYNC_PEER*`, `SYNC_MAX_*`, `answer_json` + `limit_memory` (also import) |
+| store edits | `store_transaction` (the one way connections.json is written: lock on `connections.json.lock`, `read_store`, the edit, `store_counts`, `store_text` (allow_nan off, then read back through the reader's own checks) + `store_write`: atomic, 0600, through a symlink that points at a file; `store_sweep` removes stale `.connections.json.*.tmp`), `store_op` (`store <op>`: one of `STORE_OPS` inside it), the ops `store_*` (`js_*` helpers: what JavaScript does with a value), `store_resolve`/`store_resolved` (`read resolved`: connections, trash, quick, `blank` per group), `store_command` (stdin: `STORE_OP_MAX_BYTES`, `STORE_STDIN_WAIT`, finite numbers only) |
+| export, import and sync | `portable`, `merge` (guards: `LOCAL_KEYS`, `ADDRESS_KEYS`, `_signs_in_here`, tombstones), `HOST_RE`, `ID_RE`; `sync_folder` (`sync_peers` reads the folder with no lock held, then inside `store_transaction` the file is read again, this system's file written, the merge written), `import_file` and `import_foreign` (the same: they write the merge themselves, the command prints the report without `data`); budgets of a round: `SYNC_PEER*`, `SYNC_MAX_*`, `answer_json` + `limit_memory` (also import) |
 | keyring | secret-tool calls, labels by id |
 | scaling | monitor scale, desktop scale |
 | hotkey windows | `toggle`, `place_window` (also `fullscreen_mode`: an RDP Fullscreen window is made fullscreen or maximised), `hide_window`, `hang_rect`/`hang_steps`/`show_hotkey` (hotkey windows hang from the top edge, placed in one batch before the slide), `terminal_tag`, `find_window` (`_hyprctl_json` via `capped_output`), `hypr_dispatch`, `hypr_hotkeys_sync`, `close_key` |
@@ -47,7 +47,7 @@ Singletons:
 
 | File | What |
 | --- | --- |
-| Store.qml | connections.json (read through `omaremote-session read`, the FileView only watches and writes): `stored`, `connections` (resolved), `quick`, trash, credential sets, groups, `write()`, `upsert`, `quickConnect`, `saveQuick` |
+| Store.qml | connections.json, never written here: the view comes from `omaremote-session read resolved` (the FileViews only watch): `stored`, `connections` (resolved), `quickConnections`, `trashedConnections`, `blanks`/`blankIn`, credential sets, groups; every edit is `Store.run(op, args, done, failed)` (a queue, one `store <op>` at a time, one reload after the last, `done` after it; `failed` signal), plus the two plain toggles shown at once, `toggleFavourite` and `setUi`; `credentialAfterMove` previews the move rule for the editor |
 | Sessions.qml | the running sessions (`omaremote-session list`), `launch`, `launchInTab`, `stop`, secrets, files over SFTP |
 | Sync.qml | export/import, folder sync, the file pickers, import from other clients (`scanForeign`, `importPreview`, `applyForeign`) |
 | Hotkeys.qml | hotkey windows and the Hyprland config they write |
@@ -108,11 +108,10 @@ Build: `ninja -C native/build`.
   (the updater), test_qml_palette.py (Commons.Color, PlainText), test_paste.py (Input.qml and
   PasteGuard, offscreen through tests/qml/paste.qml; needs the native build), test_limits.py (field
   limits: UI and backend equal, every Input names one, import and sync refuse longer),
-  test_store.py (ui/Store.qml against a file on disk, headless in `qs`), test_store_ops.py (the backend's
-  `store <op>` against Store.qml: the same steps leave the same file after EVERY step, with the clock and ids
-  made equal in both, each step gated on the Store having settled; the parity tests need `qs` (Quickshell) and are
-  skipped with a message on stderr without it; two processes at once, unknown keys, a file that does not read, links, bounds; deleted with the JS
-  copy when the window switches over),
+  test_store.py (ui/Store.qml against a file on disk, headless in `qs`: a file that does not read, and `StoreEdits`: edits
+  queued in order through the backend, shown when the reload is in, one reload for all, a failure said), test_store_ops.py (the backend's
+  `store <op>`, `sync` and `import` writing connections.json: two processes at once (also a sync and ops), unknown
+  keys, a file that does not read is never written, links, bounds, the settled quirks (`Quirks`), `read resolved`),
   test_quick.py (Format.quickCredential through tests/qml/format.qml), test_import.py (.rdp, Remmina,
   1Remote, ~/.ssh/config: parsers, refused values, idempotent re-import), test_gliff.py (the protocol
   against gliff-proto's fixtures via gliff-proto-test, the ssh command, exit messages; Decoder: omaremote-gliff against a fake

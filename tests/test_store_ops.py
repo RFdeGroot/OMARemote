@@ -1,14 +1,9 @@
-"""The store edits of omaremote-session (`store <op>`, bin/omaremote-session) against ui/Store.qml.
+"""The store edits of omaremote-session (`store <op>`, `sync`, `import`; bin/omaremote-session).
 
-Parity: the same steps through Store.qml (run headless in Quickshell, as tests/test_store.py does) and
-through the backend leave the same connections.json. The time and the random part of an id are made
-equal on both sides (Date.now and Math.random replaced in the QML run, now_ms and store_random in the
-backend), so the files are compared as they are, not normalised: ids, `modified` and `deleted` stamps
-included. Only JSON is compared, not bytes: key order inside an object and the white space are not
-part of the format.
-
-Then what Store.qml cannot do: two processes at once, unknown keys, a file that does not read,
-a symlinked lock, the bounds on what arrives on stdin."""
+Every edit of connections.json is the backend's: under a lock, written atomically, nothing lost when two
+writers meet, every key it does not know kept, a file that does not read never written, bounds on what
+arrives on stdin. (Until the window switched over, these ran in step with ui/Store.qml's own functions;
+the parity tests went with that copy.)"""
 import concurrent.futures
 import contextlib
 import importlib.machinery
@@ -27,244 +22,18 @@ from unittest import mock
 sys.dont_write_bytecode = True
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-UI = os.path.join(HERE, "..", "ui")
 BIN = os.path.join(HERE, "..", "bin", "omaremote-session")
-QS = shutil.which("qs")
 _loader = importlib.machinery.SourceFileLoader("session_store_ops", BIN)
 _spec = importlib.util.spec_from_loader("session_store_ops", _loader)
 session = importlib.util.module_from_spec(_spec)
 _loader.exec_module(session)
 
-T0 = 1_800_000_000_000  # the fake "now" of the first step (ms)
+T0 = 1_800_000_000_000  # a fake "now" (ms)
 DAY = 24 * 3600 * 1000
-POLL_MS = 25            # how often the QML run looks whether the Store has settled
-SETTLE_POLLS = 4        # quiet polls (nothing read, nothing running) that make a step settled
-STEP_DEADLINE_S = 20    # one step that has not settled by then fails the run
-RUN_DEADLINE_S = 100    # the whole QML run
-
-# The QML run: starts when the Store has read its file, then runs the steps one at a time. A step
-# that wrote different text waits for the Store's own re-read of the file (Store.parsed counts them;
-# a write of the very same text changes nothing, so no read comes) and for it to
-# be quiet before the next one starts, so a slow machine only makes the run slower, never different;
-# a step that never settles fails the run (FAIL). After each step it logs what the Store holds as it
-# writes it (STATE), the file as it stands then. A step is [function, arguments, now]; an argument
-# "@N" is what step N returned.
-SHELL = """import Quickshell
-import QtQuick
-import "store"
-ShellRoot {
-    property var steps: JSON.parse(Quickshell.env("STEPS"))
-    property int step: 0
-    property int polls: 0
-    property int stepPolls: 0
-    property int quiet: 0
-    property int parsedAt: 0
-    property bool mustParse: false
-    property bool finished: false
-    property var results: []
-    function subst(v) {
-        if (typeof v === "string" && v.charAt(0) === "@")
-            return results[Number(v.substring(1))]
-        if (Array.isArray(v))
-            return v.map(subst)
-        if (v && typeof v === "object") {
-            var o = {}
-            for (var k in v)
-                o[k] = subst(v[k])
-            return o
-        }
-        return v
-    }
-    function fail(why) {
-        console.log("FAIL " + why)
-        finished = true
-        Qt.quit()
-    }
-    function next() {
-        quiet = 0
-        stepPolls = 0
-        if (step < steps.length) {
-            var s = steps[step]
-            Store.clock = s[2]
-            var expected = Store.expected
-            parsedAt = Store.parsed
-            var r = Store[s[0]].apply(Store, subst(s[1]))
-            mustParse = Store.expected !== expected  // a write of other text: the file changes, the Store reads it
-            results.push(r === undefined ? null : r)
-            console.log("RES " + step + " " + JSON.stringify(r === undefined ? null : r))
-            console.log("STATE " + step + " " + JSON.stringify(Store.snapshot()))
-            step++
-            return
-        }
-        finished = true
-        console.log("VIEW " + JSON.stringify({ loaded: Store.loaded, broken: Store.broken,
-            connections: Store.connections, trash: Store.trashedConnections, quick: Store.quickConnections }))
-        done.start()
-    }
-    Timer {
-        interval: %(poll)d; running: true; repeat: true
-        onTriggered: {
-            if (finished)
-                return
-            polls++
-            stepPolls++
-            if (polls * %(poll)d > %(run)d * 1000)
-                return fail("the run took more than %(run)d s")
-            if (stepPolls * %(poll)d > %(stepmax)d * 1000)
-                return fail("step " + (step - 1) + " did not settle in %(stepmax)d s")
-            // Settled: read, nothing running, and (after a write) its re-read has come in.
-            var idle = Store.loaded && !Store.readerBusy && (!mustParse || Store.parsed > parsedAt)
-            quiet = idle ? quiet + 1 : 0
-            if (quiet >= %(quiet)d)
-                next()
-        }
-    }
-    Timer { id: done; interval: 200; onTriggered: Qt.quit() }
-}
-""" % {"poll": POLL_MS, "quiet": SETTLE_POLLS, "stepmax": STEP_DEADLINE_S, "run": RUN_DEADLINE_S}
-
-
-def run_js(initial, steps, stamps=None):
-    """The steps through ui/Store.qml: (the file it wrote, what each step returned, the view, and what
-    the Store held after each step: the file as it is written then)."""
-    with tempfile.TemporaryDirectory() as d:
-        shell = os.path.join(d, "shell")
-        os.makedirs(os.path.join(shell, "store"))
-        with open(os.path.join(UI, "Store.qml")) as f:
-            text = f.read()
-        # Date.now and Math.random cannot be replaced from outside (Quickshell's engine refuses), so
-        # the two calls go through a clock and a counter the run sets: the only change to the file.
-        self_check = (text.count("Date.now()"), text.count("Math.random()"))
-        assert self_check[0] >= 1 and self_check[1] == 1, self_check
-        text = text.replace("Date.now()", "root.clock").replace("Math.random()", "root.random()")
-        text = text.replace("    id: root\n", "    id: root\n    property real clock: 0\n    property int counter: 0\n"
-                            "    property int parsed: 0\n    property bool readerBusy: reader.running || reader.again\n"
-                            "    function random() { counter++; return (counter + 0.5) / 1e6 }\n"
-                            "    property int expected: 0\n    property string lastText: \"\"\n"
-                            "    function noteWrite(text) { if (text !== lastText) expected++; lastText = text; file.setText(text) }\n"
-                            "    function snapshot() { return { version: 3, ui: ui, credentials: credentials, groups: groupSettings,"
-                            " connections: stored, trash: trash, deleted: deleted, deletedGroups: deletedGroups, quick: quick } }\n", 1)
-        assert text.count("        file.setText(JSON.stringify(") == 1
-        text = text.replace("        file.setText(JSON.stringify(", "        root.noteWrite(JSON.stringify(", 1)
-        assert text.count("        var answer = null\n") == 1
-        text = text.replace("        var answer = null\n", "        root.parsed++\n        var answer = null\n", 1)
-        with open(os.path.join(shell, "store", "Store.qml"), "w") as f:
-            f.write(text)
-        shutil.copytree(os.path.join(UI, "js"), os.path.join(shell, "store", "js"))
-        with open(os.path.join(shell, "store", "qmldir"), "w") as f:
-            f.write("singleton Store 1.0 Store.qml\n")
-        with open(os.path.join(shell, "shell.qml"), "w") as f:
-            f.write(SHELL)
-        cfg = os.path.join(d, "config", "omaremote")
-        os.makedirs(cfg)
-        path = os.path.join(cfg, "connections.json")
-        with open(path, "w") as f:
-            json.dump(initial, f)
-        if stamps is not None:
-            with open(os.path.join(cfg, "last-connected.json"), "w") as f:
-                json.dump(stamps, f)
-        env = dict(os.environ, XDG_CONFIG_HOME=os.path.join(d, "config"), QT_QPA_PLATFORM="offscreen",
-                   QT_FORCE_STDERR_LOGGING="1", XDG_RUNTIME_DIR=d, OMAREMOTE_BIN=BIN,
-                   STEPS=json.dumps([[s[0], s[1], s[2]] for s in steps]))
-        proc = subprocess.run([QS, "-p", shell], env=env, capture_output=True, text=True, timeout=120)
-        lines = (proc.stdout + proc.stderr).splitlines()
-        results, states = {}, {}
-        view = None
-        for line in lines:
-            if "FAIL " in line:
-                raise AssertionError("the Quickshell run failed: " + line.split("FAIL ", 1)[1])
-            if "STATE " in line:
-                n, text = line.split("STATE ", 1)[1].split(" ", 1)
-                states[int(n)] = json.loads(text)
-            elif "RES " in line:
-                n, text = line.split("RES ", 1)[1].split(" ", 1)
-                results[int(n)] = json.loads(text)
-            elif "VIEW " in line:
-                view = json.loads(line.split("VIEW ", 1)[1])
-        if view is None:
-            raise AssertionError("no answer from Quickshell:\n" + proc.stderr[-2000:])
-        with open(path) as f:
-            return json.load(f), [results.get(i) for i in range(len(steps))], view, [states.get(i) for i in range(len(steps))]
-
-
-# Store.qml's function -> (the op, its arguments from the function's, how the answer reads like its return value)
-def _ids(rows):
-    return [r["id"] for r in rows]
-
-
-OPS = {
-    "upsert": ("upsert", lambda c: {"connection": c}, lambda a: a.get("id", "")),
-    "duplicate": ("duplicate", lambda i: {"id": i}, lambda a: a.get("id", "")),
-    "trashConnections": ("trash", lambda ids, origin=None: dict({"ids": ids}, **({"from": origin} if origin else {})),
-                         lambda a: a["dropped"]),
-    "restore": ("restore", lambda i: {"id": i}, lambda a: None),
-    "purge": ("purge", lambda i: {"id": i}, lambda a: None),
-    "purgeOld": ("purge-old", lambda: {}, lambda a: a["purged"]),
-    "touch": ("touch", lambda ids: {"ids": ids}, lambda a: None),
-    "touchGroups": ("touch-groups", lambda names: {"names": names}, lambda a: None),
-    "toggleFavourite": ("toggle-favourite", lambda i: {"id": i}, lambda a: None),
-    "setNotThisComputer": ("set-not-this-computer", lambda i, on: {"id": i, "on": on}, lambda a: None),
-    "upsertCredential": ("upsert-credential", lambda c: {"credential": c}, lambda a: a["id"]),
-    "removeCredential": ("remove-credential", lambda i: {"id": i}, lambda a: None),
-    "setGroup": ("set-group", lambda name, cred, settings, apply: {"name": name, "credential": cred,
-                                                                    "settings": settings, "applyToMembers": apply},
-                 lambda a: None),
-    "createGroup": ("create-group", lambda n: {"name": n}, lambda a: None),
-    "renameGroup": ("rename-group", lambda a, b: {"from": a, "to": b}, lambda a: None),
-    "deleteGroup": ("delete-group", lambda n: {"name": n}, lambda a: a["count"]),
-    "moveToGroup": ("move-to-group", lambda ids, n: {"ids": ids, "name": n}, lambda a: a["moved"]),
-    "quickConnect": ("quick-connect", lambda spec: {"spec": spec}, lambda a: a["id"]),
-    "saveQuick": ("save-quick", lambda i, c=None: dict({"id": i}, **({"connection": c} if c else {})),
-                  lambda a: a.get("id", "")),
-    "forgetQuick": ("forget-quick", lambda i: {"id": i}, lambda a: None),
-    "setUi": ("set-ui", lambda k, v: {"key": k, "value": v}, lambda a: None),
-}
-
-
-def _subst(v, results):
-    if isinstance(v, str) and v.startswith("@"):
-        return results[int(v[1:])]
-    if isinstance(v, list):
-        return [_subst(x, results) for x in v]
-    if isinstance(v, dict):
-        return {k: _subst(x, results) for k, x in v.items()}
-    return v
-
-
-def run_py(initial, steps, stamps=None):
-    """The same steps through store_op: (the file, what each step returned, the answers, the view, the
-    file after each step)."""
-    with tempfile.TemporaryDirectory() as d:
-        cfg = os.path.join(d, "omaremote")
-        os.makedirs(cfg)
-        path = os.path.join(cfg, "connections.json")
-        with open(path, "w") as f:
-            json.dump(initial, f)
-        clock = [0]
-        counter = [0]
-
-        def rand():
-            counter[0] += 1
-            return counter[0]
-        results, answers, files = [], [], []
-        with mock.patch.object(session, "now_ms", lambda: clock[0]), mock.patch.object(session, "store_random", rand):
-            for name, args, now in steps:
-                clock[0] = now
-                op, convert, ret = OPS[name]
-                answer = session.store_op(op, convert(*_subst(args, results)), path)
-                answers.append(answer)
-                with open(path) as f:
-                    files.append(json.load(f))  # the file after this step, to compare with Store.qml's
-                # Where Store.qml finds nothing to do it returns "" (or nothing); the backend answers ok: false.
-                results.append(ret(answer) if answer["ok"] else ("" if name in ("duplicate", "saveQuick") else None))
-        with open(path) as f:
-            final = json.load(f)
-        view = session.store_resolved(session.read_store("connections", path)["data"], stamps or {})
-        return final, results, answers, view, files
 
 
 def full(**kw):
-    """A connection as the editor holds it (Store.withDefaults)."""
+    """A connection as the editor holds it: every default, then what is given."""
     return dict(session.STORE_VIEW_DEFAULTS, **kw)
 
 
@@ -308,125 +77,13 @@ def start_file():
     }
 
 
-def scenario():
-    """Every op of Store.qml, with the cases that differ: new and existing, found and not, empty."""
-    steps = []
+class ReadResolved(unittest.TestCase):
+    """`read resolved`: the connections, the trash and the quick ones as the window shows them, and the
+    blank connection of every group."""
 
-    def add(name, *args):
-        steps.append((name, list(args), T0 + 1000 * (len(steps) + 1)))
-        return "@%d" % (len(steps) - 1)
-    # upsert: new (an id is made), existing with resolved-only keys and a set's user name that goes,
-    # one that sets what its group sets (dropped), the unknown key still in what the editor holds.
-    add("upsert", full(id="", name="Fresh", host="n1.acme.lan", group="Office", credential="inherit"))
-    add("upsert", full(id="c1", name="Office DC 2", host="dc01.acme.lan", group="Office", credential="inherit",
-                       display="fixed", username="ignored", credentialSource="group", secretKind="credential",
-                       secretId="k1", modified=10))
-    add("upsert", full(id="c5", name="Own login", host="rd05.acme.lan", username="bob", domain="ACME",
-                       savePassword=True, gatewaySavePassword=True, aliases=["x9"], future={"deep": [1]},
-                       lastConnected=50, port=3390))
-    add("upsert", full(id="", name="Plain", host="p1.acme.lan", protocol="vnc", port=""))
-    # a set's user name, domain and password flag do not stay on a connection that uses the set
-    add("upsert", full(id="", name="Via set", host="vs.acme.lan", credential="k1", username="zed", domain="D",
-                       savePassword=True))
-    add("duplicate", "c5")
-    add("duplicate", "c1")
-    add("duplicate", "nope")
-    add("toggleFavourite", "c3")
-    add("toggleFavourite", "c3")
-    add("toggleFavourite", "c1")
-    add("toggleFavourite", "nope")
-    add("setNotThisComputer", "c4", True)
-    add("setNotThisComputer", "c2", True)
-    add("setNotThisComputer", "c4", False)
-    add("setNotThisComputer", "c4", True)
-    add("touch", ["c1", "t2", "nope"])
-    add("touchGroups", ["Office", "nope"])
-    add("touchGroups", [])
-    add("trashConnections", ["c2", "c6"])
-    add("trashConnections", ["c3", "c7"], "laptop")
-    add("trashConnections", [])
-    add("restore", "c2")
-    add("restore", "nope")
-    add("restore", "t1")
-    add("purge", "t2")
-    add("purge", "nope")
-    add("purgeOld")
-    add("purgeOld")
-    add("upsertCredential", {"username": "u2", "domain": "ACME", "savePassword": True})
-    add("upsertCredential", {"id": "k1", "username": "svc2", "savePassword": False})
-    add("upsertCredential", {"id": "k4", "username": "x"})
-    add("setGroup", "Office", "k3", {"display": "fit", "openIn": "window"}, True)
-    add("setGroup", "NewG", "", {}, False)
-    add("setGroup", "Lab", "k1", {"width": 800, "scale": "150"}, False)
-    add("setGroup", "NoMembers", "", {"width": 1000}, True)
-    add("createGroup", "Empty")
-    add("createGroup", "Empty")
-    add("createGroup", "Lab")
-    add("moveToGroup", ["c1", "c4", "c5", "c2"], "Empty")
-    add("moveToGroup", ["c1"], "Empty")
-    add("moveToGroup", ["c5", "c6"], "")
-    add("moveToGroup", ["c1", "c7"], "Office")
-    add("moveToGroup", ["nope"], "Lab")
-    # custom, no user name of its own, into a group that has a set: it follows the group
-    add("moveToGroup", ["@3"], "Office")
-    add("renameGroup", "Empty", "Renamed")
-    add("renameGroup", "same", "same")
-    add("renameGroup", "Ghost", "Spirit")
-    add("deleteGroup", "Office")
-    add("deleteGroup", "nonexistent")
-    add("removeCredential", "k1")
-    add("removeCredential", "nope")
-    # quick connections: new, the same server again (any case: found, moved first), another
-    # user, ssh with a key, the card's credential; then more than ten.
-    q1 = add("quickConnect", {"protocol": "rdp", "host": "Q1.acme.lan", "port": 3389, "username": "bob",
-                              "domain": "ACME", "credential": "custom"})
-    add("quickConnect", {"protocol": "rdp", "host": "q1.ACME.lan", "port": 3389, "username": "bob", "credential": "k3"})
-    add("quickConnect", {"protocol": "rdp", "host": "q1.acme.lan", "port": 3389, "username": "amy"})
-    q4 = add("quickConnect", {"protocol": "ssh", "host": "s1.acme.lan", "port": 22, "sshKey": "~/.ssh/id_x"})
-    for i in range(10):
-        add("quickConnect", {"protocol": "vnc", "host": "v%d.acme.lan" % i, "port": 5900})
-    add("quickConnect", {"protocol": "rdp", "host": "qq.acme.lan", "port": 3389})
-    add("forgetQuick", "nope")
-    add("saveQuick", q4)
-    add("saveQuick", "q1", full(name="Saved q1", host="qq.acme.lan", port=3389, id="q1", used=5, quick=True))
-    add("saveQuick", "nope")
-    add("setUi", "pinned", False)
-    add("setUi", "newKey", {"a": {"b": [1, "x", None]}})
-    add("setUi", "sync", {"folder": "/other"})
-    add("forgetQuick", q1)
-    return steps
-
-
-def same_json(test, a, b, msg=None):
-    test.assertEqual(json.dumps(a, sort_keys=True, indent=1), json.dumps(b, sort_keys=True, indent=1), msg)
-
-
-if not QS:
-    # A skip is easy to miss: the parity run is the test that keeps the backend and Store.qml equal.
-    print("test_store_ops: SKIPPING the parity tests (ParityWithStoreQml): they need Quickshell (`qs` on PATH)",
-          file=sys.stderr)
-
-
-@unittest.skipUnless(QS, "needs Quickshell (qs): the parity tests of the backend against ui/Store.qml are NOT run")
-class ParityWithStoreQml(unittest.TestCase):
-    def test_every_op_leaves_the_file_store_qml_leaves(self):
-        steps = scenario()
-        initial = start_file()
-        js_file, js_results, js_view, js_states = run_js(initial, steps)
-        py_file, py_results, answers, py_view, py_states = run_py(initial, steps)
-        # What they returned, step by step (a quirk shows by its step, not by a diff of the end).
-        for i, step in enumerate(steps):
-            if step[0] == "moveToGroup":
-                js_results[i] = _ids(js_results[i])  # Store.qml returns the connections, the backend a summary
-            self.assertEqual(js_results[i], py_results[i], "step %d: %s %s -> %s" % (i, step[0], step[1], answers[i]))
-            # and the file after each step, not only at the end (a later step would cover for it)
-            same_json(self, js_states[i], py_states[i], "after step %d: %s %s" % (i, step[0], step[1]))
-        same_json(self, js_file, py_file)
-        self.assertTrue(len(py_file["connections"]) > 5)
-
-    def test_the_view_is_what_store_qml_shows(self):
-        # connections, the trash and the quick ones resolved: every way to sign in, ports, inheritance
-        # from the group, last-connected stamps (the file's own and the supervisor's), junk kept out.
+    def test_the_view_resolves_every_way_to_sign_in(self):
+        # ports, inheritance from the group, last-connected stamps (the file's own and the supervisor's),
+        # junk kept out.
         initial = start_file()
         initial["connections"] += [
             {"id": "r1", "host": "a.acme.lan", "credential": "k3", "port": 0},
@@ -439,13 +96,6 @@ class ParityWithStoreQml(unittest.TestCase):
         ]
         initial["groups"]["Lab"]["credential"] = "k3"
         stamps = {"c1": 200, "r6": 40, "r4": 10, "x": 5}
-        js_file, _, js_view, _ = run_js(initial, [], stamps)
-        py_file, _, _, py_view, _ = run_py(initial, [], stamps)
-        for key in ("connections", "trash", "quick"):
-            same_json(self, js_view[key], py_view[key], key)
-        self.assertEqual(len(py_view["connections"]), len(initial["connections"]) - 1)
-        self.assertEqual(py_view["quick"][0]["lastConnected"], 1700000000)
-        # and the way a front end asks for it
         with tempfile.TemporaryDirectory() as d:
             path, last = os.path.join(d, "connections.json"), os.path.join(d, "last-connected.json")
             with open(path, "w") as f:
@@ -453,13 +103,40 @@ class ParityWithStoreQml(unittest.TestCase):
             with open(last, "w") as f:
                 json.dump(stamps, f)
             answer = session.read_store("resolved", path, last)
-            self.assertEqual(answer["data"], session.read_store("connections", path)["data"])
-            same_json(self, answer["connections"], js_view["connections"])
-            same_json(self, answer["trash"], js_view["trash"])
-            same_json(self, answer["quick"], js_view["quick"])
+        self.assertEqual(answer["data"], initial)
+        by = {c["id"]: c for c in answer["connections"]}
+        self.assertEqual(len(answer["connections"]), len(initial["connections"]) - 1)  # none without an id
+        self.assertEqual(by["c1"]["lastConnected"], 200)                              # the supervisor's stamp
+        self.assertEqual(by["r6"]["lastConnected"], 90)                               # the file's own, newer
+        self.assertEqual((by["c1"]["credentialSource"], by["c1"]["username"]), ("group", "svc"))
+        self.assertEqual((by["r1"]["credentialSource"], by["r1"]["username"], by["r1"]["port"]), ("set", "adm", 3389))
+        self.assertEqual(by["r2"]["port"], 5900)
+        self.assertEqual(by["r5"]["port"], "2201")
+        self.assertEqual((by["c5"]["secretKind"], by["c5"]["secretId"]), ("connection", "c5"))
+        self.assertEqual(by["c1"]["width"], 1280)                                      # from the group
+        self.assertEqual([t["id"] for t in answer["trash"]], ["t1", "t2", "t3"])
+        self.assertEqual((answer["trash"][1]["trashedFrom"], answer["trash"][1]["width"]), ("laptop", 1280))
+        self.assertEqual(answer["quick"][0]["lastConnected"], 1700000000)
+        self.assertTrue(answer["quick"][0]["quick"])
+
+    def test_a_blank_connection_per_group(self):
+        initial = start_file()
+        initial["groups"]["Lab"]["credential"] = "k3"
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "connections.json")
+            with open(path, "w") as f:
+                json.dump(initial, f)
+            blank = session.read_store("resolved", path)["blank"]
+        self.assertEqual(set(blank), {"", "Office", "Lab"})
+        self.assertEqual((blank[""]["id"], blank[""]["port"], blank[""]["credential"], blank[""]["secretId"]),
+                         ("", 3389, "custom", ""))
+        self.assertEqual((blank["Office"]["width"], blank["Office"]["credential"], blank["Office"]["username"]),
+                         (1280, "inherit", "svc"))
+        self.assertEqual((blank["Lab"]["credential"], blank["Lab"]["username"], blank["Lab"]["group"]),
+                         ("inherit", "adm", "Lab"))
 
 
-# ---------------------------------------------------------------- what Store.qml cannot do
+# ---------------------------------------------------------------- the file, the lock, the bounds
 
 def env_for(d):
     return dict(os.environ, XDG_CONFIG_HOME=os.path.join(d, "config"), XDG_RUNTIME_DIR=os.path.join(d, "run"),
@@ -539,6 +216,292 @@ class Concurrent(Case):
         self.assertIn("another edit", answer["error"])
         self.assertEqual(self.raw(), before)
         self.ok("set-ui", {"key": "k", "value": 1})  # let go: the next one goes through
+
+
+def peer_file(*conns, system="laptop"):
+    return {"format": "omaremote-sync", "version": 1, "system": system, "written": session.now_ms() - 1000,
+            "connections": list(conns), "groups": {}, "deleted": {}}
+
+
+def peer_conn(cid, host):
+    return {"id": cid, "name": cid, "host": host, "protocol": "rdp", "port": 3389, "modified": session.now_ms() - 5000}
+
+
+class Syncing(Case):
+    """`sync` and `import` write their merge themselves, under the store's lock."""
+
+    def setUp(self):
+        super().setUp()
+        self.folder = os.path.join(self.dir, "sync")
+        os.makedirs(self.folder)
+        base = start_file()
+        base["ui"] = dict(base.get("ui") or {}, sync={"folder": self.folder, "system": "here"})
+        base["unk_top"] = {"keep": [1, 2]}
+        self.put(base)
+        self.base = base
+
+    def peer(self, *conns):
+        with open(os.path.join(self.folder, "laptop.omaremote.json"), "w") as f:
+            json.dump(peer_file(*conns), f)
+
+    def sync_cli(self):
+        done = subprocess.run([BIN, "sync"], capture_output=True, env=env_for(self.dir), timeout=60)
+        return done.returncode, json.loads(done.stdout.decode())
+
+    def test_a_round_writes_the_merge_and_keeps_the_rest(self):
+        self.peer(peer_conn("c-peer", "peer1.example.com"))
+        code, answer = self.sync_cli()
+        self.assertEqual(code, 0, answer)
+        self.assertEqual(answer["report"]["added"], ["c-peer"])
+        self.assertNotIn("data", answer)  # written, not handed to the window to apply
+        data = self.get()
+        self.assertIn("c-peer", [c["id"] for c in data["connections"]])
+        self.assertEqual(data["unk_top"], {"keep": [1, 2]})
+        self.assertEqual(data["ui"], self.base["ui"])
+        self.assertEqual(data["credentials"], self.base["credentials"])
+        self.assertEqual(data["quick"], self.base["quick"])
+
+    def test_an_import_writes_the_merge_and_keeps_the_rest(self):
+        path = os.path.join(self.dir, "export.json")
+        with open(path, "w") as f:
+            json.dump(dict(peer_file(peer_conn("c-in", "in1.example.com")), format="omaremote-export"), f)
+        done = subprocess.run([BIN, "import", path], capture_output=True, env=env_for(self.dir), timeout=60)
+        answer = json.loads(done.stdout.decode())
+        self.assertEqual(done.returncode, 0, answer)
+        self.assertEqual(answer["report"]["added"], ["c-in"])
+        self.assertNotIn("data", answer)
+        data = self.get()
+        self.assertIn("c-in", [c["id"] for c in data["connections"]])
+        self.assertEqual(data["unk_top"], {"keep": [1, 2]})
+        self.assertEqual(data["ui"], self.base["ui"])
+
+    def test_a_sync_and_store_ops_at_once_lose_nothing(self):
+        self.peer(*[peer_conn("c-peer%d" % i, "peer%d.example.com" % i) for i in range(5)])
+        stop = []
+
+        def ops():
+            for i in range(30):
+                code, answer = cli(self.dir, "upsert", {"connection": {"id": "", "name": "mine-%d" % i,
+                                                                       "host": "m%d.example.com" % i}})
+                if code != 0 or not answer["ok"]:
+                    return (code, answer)
+            return None
+
+        def rounds():
+            for _ in range(8):
+                code, answer = self.sync_cli()
+                if code != 0:
+                    return (code, answer)
+            return None
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            a, b = pool.submit(ops), pool.submit(rounds)
+            self.assertIsNone(a.result())
+            self.assertIsNone(b.result())
+        names = {c.get("name") for c in self.get()["connections"]}
+        self.assertTrue({"mine-%d" % i for i in range(30)} <= names)
+        self.assertTrue({"c-peer%d" % i for i in range(5)} <= names)
+
+    def test_a_file_that_does_not_read_is_never_written_by_sync_or_import(self):
+        self.peer(peer_conn("c-peer", "peer1.example.com"))
+        path = os.path.join(self.dir, "export.json")
+        with open(path, "w") as f:
+            json.dump(peer_file(peer_conn("c-in", "in1.example.com")), f)
+        for text in ('{"connections": [{"id": "c1"},]}', "5", '{"connections": {}}'):
+            self.put(text=text)
+            with self.assertRaises(ValueError):
+                session.sync_folder(self.path, T0)
+            with self.assertRaises(ValueError):
+                session.import_file(path, self.path, T0)
+            self.assertEqual(self.raw().decode(), text)
+        # A newer file, and one over the counts: the same.
+        for data in ({"version": 4, "connections": [], "ui": self.base["ui"]},
+                     {"connections": [{"id": "c%d" % i, "host": "a"} for i in range(2001)], "ui": self.base["ui"]}):
+            self.put(data)
+            before = self.raw()
+            with self.assertRaises(ValueError):
+                session.sync_folder(self.path, T0)
+            with self.assertRaises(ValueError):
+                session.import_file(path, self.path, T0)
+            self.assertEqual(self.raw(), before)
+
+    def test_a_merge_that_would_not_read_back_is_not_written(self):
+        self.peer(peer_conn("c-peer", "peer1.example.com"))
+        before = self.raw()
+        with mock.patch.object(session, "store_counts", lambda d: ["more than 0 connections"]):
+            with self.assertRaises(ValueError):
+                session.sync_folder(self.path, T0)
+        self.assertEqual(self.raw(), before)
+
+    def test_the_settings_changing_under_a_round_stop_it(self):
+        self.peer(peer_conn("c-peer", "peer1.example.com"))
+        real = session.sync_peers
+
+        def changed(folder, system):
+            out = real(folder, system)
+            self.ok("set-ui", {"key": "sync", "value": {"folder": self.folder, "system": "other"}})
+            return out
+        with mock.patch.object(session, "sync_peers", changed):
+            with self.assertRaises(ValueError):
+                session.sync_folder(self.path, T0)
+        self.assertNotIn("c-peer", [c["id"] for c in self.get()["connections"]])
+
+    def test_an_idle_round_writes_nothing(self):
+        self.peer(peer_conn("c-peer", "peer1.example.com"))
+        session.sync_folder(self.path, session.now_ms())       # takes the peer in
+        session.sync_folder(self.path, session.now_ms())       # nothing new: the same again
+        before, st = self.raw(), os.stat(self.path)
+        for _ in range(2):
+            answer = session.sync_folder(self.path, session.now_ms())
+            self.assertEqual(answer["report"]["added"], [])
+            now = os.stat(self.path)
+            self.assertEqual((self.raw(), now.st_ino, now.st_mtime_ns), (before, st.st_ino, st.st_mtime_ns),
+                             "an idle round rewrote connections.json")
+
+    def test_this_systems_file_is_written_outside_the_lock(self):
+        # A stalled share must not hold up the store's edits: the folder is touched before the lock.
+        self.peer(peer_conn("c-peer", "peer1.example.com"))
+        seen = []
+        real = session.write_json_atomic
+
+        def probe(path, data):
+            try:
+                with session.store_locked(self.path, wait=0.3):
+                    seen.append("free")
+            except session.StoreRefused:
+                seen.append("held")
+            return real(path, data)
+        with mock.patch.object(session, "write_json_atomic", probe):
+            session.sync_folder(self.path, session.now_ms())
+        self.assertEqual(seen, ["free"])
+
+    def test_a_round_waits_for_the_lock_and_does_not_read_the_folder_under_it(self):
+        # What the round reads from the folder (the slow part) happens before the lock is taken.
+        self.peer(peer_conn("c-peer", "peer1.example.com"))
+        held = []
+        real = session.sync_peers
+
+        def check(folder, system):
+            try:
+                with session.store_locked(self.path, wait=0.5):
+                    held.append(False)
+            except session.StoreRefused:
+                held.append(True)
+            return real(folder, system)
+        with mock.patch.object(session, "sync_peers", check):
+            session.sync_folder(self.path, T0)
+        self.assertEqual(held, [False])
+
+
+class Quirks(Case):
+    """What the JavaScript copy of these ops did oddly, now settled."""
+
+    def setUp(self):
+        super().setUp()
+        self.put(start_file())
+
+    def test_a_duplicate_has_no_aliases_and_is_named(self):
+        data = self.get()
+        by = {c["id"]: c for c in data["connections"]}
+        self.assertEqual(by["c5"]["aliases"], ["x9"])
+        copy_id = self.ok("duplicate", {"id": "c5"})["id"]
+        copy = {c["id"]: c for c in self.get()["connections"]}[copy_id]
+        self.assertNotIn("aliases", copy)
+        self.assertEqual(copy["name"], "Own login (copy)")
+        self.assertEqual({c["id"]: c for c in self.get()["connections"]}["c5"]["aliases"], ["x9"])  # the original keeps them
+        # no name: the host says which one
+        nameless = {c["id"]: c for c in self.get()["connections"]}["c7"]
+        self.assertNotIn("name", nameless)
+        copy_id = self.ok("duplicate", {"id": "c7"})["id"]
+        self.assertEqual({c["id"]: c for c in self.get()["connections"]}[copy_id]["name"], "rd07.acme.lan (copy)")
+        # neither name nor host
+        data = self.get()
+        data["connections"].append({"id": "c8"})
+        self.put(data)
+        copy_id = self.ok("duplicate", {"id": "c8"})["id"]
+        self.assertEqual({c["id"]: c for c in self.get()["connections"]}[copy_id]["name"], "Connection (copy)")
+
+    def test_renaming_a_group_that_is_not_there_is_refused(self):
+        self.refused("rename-group", {"from": "Nowhere", "to": "Anywhere"}, "no such group")
+        self.assertNotIn("Anywhere", self.get()["groups"])
+        self.assertNotIn("Nowhere", self.get()["deletedGroups"])
+
+    def test_renaming_onto_a_group_that_is_there_is_refused(self):
+        self.refused("rename-group", {"from": "Lab", "to": "Office"}, "already")
+        self.refused("rename-group", {"from": "Lab", "to": "office"}, "already")  # whatever the case
+        data = self.get()
+        data["connections"].append({"id": "c9", "host": "g.acme.lan", "group": "OnlyHere"})  # a group by its members only
+        self.put(data)
+        self.refused("rename-group", {"from": "Lab", "to": "OnlyHere"}, "already")
+
+    def test_a_group_known_by_its_connections_alone_renames(self):
+        data = self.get()
+        data["connections"].append({"id": "c9", "host": "g.acme.lan", "group": "OnlyHere"})
+        self.put(data)
+        self.ok("rename-group", {"from": "OnlyHere", "to": "Moved"})
+        by = {c["id"]: c for c in self.get()["connections"]}
+        self.assertEqual(by["c9"]["group"], "Moved")
+        self.assertIn("Moved", self.get()["groups"])
+        # and a rename that only changes the case of its own name
+        self.ok("rename-group", {"from": "Moved", "to": "moved"})
+        self.assertIn("moved", self.get()["groups"])
+
+    def test_quick_connect_compares_ports_as_numbers(self):
+        data = self.get()
+        data["quick"][0]["port"] = "3389"  # a hand edit
+        self.put(data)
+        answer = self.ok("quick-connect", {"spec": {"protocol": "rdp", "host": "QQ.acme.lan", "port": 3389}})
+        self.assertEqual(answer["id"], "q1")
+        self.assertEqual(len(self.get()["quick"]), 1)
+
+    def test_what_changes_nothing_writes_nothing(self):
+        steps = [
+            ("toggle-favourite", {"id": "nope"}),
+            ("set-not-this-computer", {"id": "c1", "on": False}),
+            ("set-not-this-computer", {"id": "nope", "on": True}),
+            ("touch", {"ids": ["nope"]}),
+            ("touch", {"ids": []}),
+            ("touch-groups", {"names": ["Nope"]}),
+            ("set-ui", {"key": "pinned", "value": True}),
+            ("set-ui", {"key": "other", "value": {"a": [1, 2]}}),
+            ("forget-quick", {"id": "q-nope"}),
+            ("purge", {"id": "nope"}),
+            ("create-group", {"name": "Office"}),
+        ]
+        before = self.raw()
+        mtime = os.stat(self.path).st_mtime_ns
+        inode = os.stat(self.path).st_ino
+        for op, args in steps:
+            with self.subTest(op=op, args=args):
+                self.ok(op, args)
+                self.assertEqual(self.raw(), before)
+                self.assertEqual((os.stat(self.path).st_mtime_ns, os.stat(self.path).st_ino), (mtime, inode),
+                                 "written again though nothing changed")
+
+    def test_a_toggle_that_changes_something_writes(self):
+        self.ok("set-ui", {"key": "pinned", "value": False})
+        self.assertFalse(self.get()["ui"]["pinned"])
+        self.ok("toggle-favourite", {"id": "c1"})
+        self.assertTrue({c["id"]: c for c in self.get()["connections"]}["c1"]["favourite"])
+        self.ok("set-not-this-computer", {"id": "c4", "on": True})
+        self.assertEqual({c["id"]: c for c in self.get()["connections"]}["c4"]["notThisComputer"], "gl01.acme.lan:2200")
+        self.ok("set-not-this-computer", {"id": "c4", "on": False})
+        self.assertNotIn("notThisComputer", {c["id"]: c for c in self.get()["connections"]}["c4"])
+        self.ok("forget-quick", {"id": "q1"})
+        self.assertEqual(self.get()["quick"], [])
+        self.ok("purge", {"id": "t2"})
+        self.assertNotIn("t2", [t["connection"]["id"] for t in self.get()["trash"]])
+
+    def test_a_move_names_the_one_that_moved(self):
+        answer = self.ok("move-to-group", {"ids": ["c2"], "name": "Lab"})
+        self.assertEqual(answer["moved"], ["c2"])
+        self.assertEqual(answer["only"], {"name": "Build box", "host": "sh01.acme.lan", "credential": "custom"})
+        answer = self.ok("move-to-group", {"ids": ["c3", "c2", "c6"], "name": "Lab"})
+        self.assertEqual(answer["moved"], ["c3"])  # c2 and c6 are in Lab already
+        answer = self.ok("move-to-group", {"ids": ["c1", "c3"], "name": "Lab"})
+        self.assertEqual(sorted(answer["moved"]), ["c1"])
+        answer = self.ok("move-to-group", {"ids": ["c1", "c4", "c5"], "name": "Office"})
+        self.assertEqual(sorted(answer["moved"]), ["c1", "c4", "c5"])  # c1 went to Lab above
+        self.assertNotIn("only", answer)
 
 
 class Kept(Case):
@@ -682,6 +645,38 @@ class Unreadable(Case):
         self.put(start_file())
         self.ok("set-ui", {"key": "k", "value": 1})
         self.assertEqual(sorted(os.listdir(self.cfg)), ["connections.json", "connections.json.lock"])
+
+
+class Private(Case):
+    """Reading the store tightens the modes, as the window did at its start."""
+
+    def test_a_read_makes_the_file_and_folder_private(self):
+        self.put(start_file())
+        os.chmod(self.path, 0o644)
+        os.chmod(self.cfg, 0o755)
+        for what in ("connections", "resolved"):
+            os.chmod(self.path, 0o666)
+            os.chmod(self.cfg, 0o775)
+            session.read_store(what, self.path)
+            self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600, what)
+            self.assertEqual(os.stat(self.cfg).st_mode & 0o777, 0o700, what)
+        # the command, as the window and the plugin run it
+        os.chmod(self.path, 0o644)
+        done = subprocess.run([BIN, "read", "connections"], capture_output=True, env=env_for(self.dir), timeout=60)
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+
+    def test_a_link_and_a_file_that_is_not_there_are_left_alone(self):
+        target = os.path.join(self.dir, "dotfiles.json")
+        with open(target, "w") as f:
+            json.dump(start_file(), f)
+        os.chmod(target, 0o644)
+        os.symlink(target, self.path)
+        session.read_store("connections", self.path)
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o644)  # the target keeps its own mode
+        os.unlink(self.path)
+        self.assertEqual(session.read_store("connections", self.path), {"exists": False, "data": {}})
+        self.assertFalse(os.path.exists(self.path))
 
 
 class Links(Case):

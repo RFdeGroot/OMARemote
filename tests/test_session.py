@@ -343,7 +343,7 @@ class QuickConnections(unittest.TestCase):
                 before = f.read()
             stamps = os.path.join(d, "last-connected.json")
             session.mark_connected("q-1", stamps)
-            # The UI is the only writer of connections.json; the stamp goes into a file of its own.
+            # The supervisor never writes connections.json; the stamp goes into a file of its own.
             with open(path) as f:
                 self.assertEqual(f.read(), before)
             with open(stamps) as f:
@@ -1611,6 +1611,7 @@ class Sync(unittest.TestCase):
             with open(own) as f:
                 self.assertNotIn("alice", f.read())
             self.assertEqual(out["report"]["added"], ["c2"])
+            session.sync_folder(conf, self.NOW + 2500)  # the first round's merge is in the file now: c2 goes out too
             before = os.stat(own).st_mtime_ns
             session.sync_folder(conf, self.NOW + 5000)
             self.assertEqual(os.stat(own).st_mtime_ns, before)
@@ -3456,16 +3457,3 @@ class BrowseWhereTheShellIs(unittest.TestCase):
 class UnlockOnReturn(unittest.TestCase):
     def test_off_by_default(self):
         self.assertEqual(session.DEFAULTS["unlockAfter"], 0)
-
-    def test_store_lists_equal_the_backend(self):
-        """ui/Store.qml keeps its own copies of LOCAL_KEYS and SETTING_KEYS: a key missing there
-        would travel from the UI's side."""
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ui", "Store.qml"),
-                  encoding="utf-8") as f:
-            text = f.read()
-
-        def listed(name):
-            body = re.search(r"property var %s: \[(.*?)\]" % name, text, re.S).group(1)
-            return set(re.findall(r'"([^"]+)"', body))
-        self.assertEqual(listed("localKeys"), set(session.LOCAL_KEYS))
-        self.assertEqual(listed("settingKeys"), set(session.SETTING_KEYS))

@@ -147,7 +147,12 @@ Rectangle {
     }
     readonly property string shortcutProblem: d.openIn === "hotkey" ? Hotkeys.conflict(d.hotkey, d.id) : ""
 
+    // A save is on its way (Body.saving): Save does nothing and looks it.
+    property bool saving: false
+
     function save() {
+        if (saving)
+            return
         var c = Object.assign({}, d)
         if (c.openIn === "hotkey" && shortcutProblem !== "") {
             error = "Shortcut: " + shortcutProblem
@@ -412,7 +417,10 @@ Rectangle {
                         topPadding: 6
                         wrapMode: Text.Wrap
                         text: {
-                            var c = Store.resolve(root.d)
+                            // The set this connection signs in with: its own, or its group's.
+                            var setId = root.d.credential === "inherit" ? root.groupInfo.credential : root.d.credential
+                            var set = setId ? Store.credential(setId) : null
+                            var c = { secretKind: "credential", secretId: setId || "", savePassword: set ? !!set.savePassword : false }
                             if (!c.secretId)
                                 return "No credential set: asks when connecting"
                             if (!c.savePassword)
@@ -846,7 +854,7 @@ Rectangle {
                 font.pixelSize: Theme.small
             }
             ActionButton { text: "Cancel"; hint: "esc"; onClicked: root.cancelled() }
-            ActionButton { primary: true; text: "Save"; hint: "ctrl+s"; onClicked: root.save() }
+            ActionButton { primary: true; text: "Save"; hint: "ctrl+s"; enabled_: !root.saving; onClicked: root.save() }
         }
     }
 }

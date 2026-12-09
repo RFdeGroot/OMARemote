@@ -210,7 +210,7 @@ Rectangle {
             }
 
             // A Gliff connection to this very computer (Sessions.selfIds), or one the user said is
-            // another computer anyway (Store.setNotThisComputer, this system's only).
+            // another computer anyway (the set-not-this-computer op, this system's only).
             RowLayout {
                 Layout.fillWidth: true
                 readonly property bool self_: !!root.connection && !root.inTrash && Sessions.isSelf(root.connection.id)
@@ -230,7 +230,7 @@ Rectangle {
                 }
                 ActionButton {
                     text: parent.self_ ? "It's another computer" : "Check again"
-                    onClicked: Store.setNotThisComputer(root.connection.id, parent.self_)
+                    onClicked: Store.run("set-not-this-computer", { id: root.connection.id, on: parent.self_ })
                 }
             }
 

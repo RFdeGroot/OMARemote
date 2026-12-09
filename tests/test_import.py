@@ -51,10 +51,8 @@ class ImportTest(unittest.TestCase):
         return session.scan_foreign(list(sources), self.conns, self.ssh)
 
     def run_import(self, *sources, picked=None):
-        """Imports and saves, as the UI does. Returns the report."""
-        out = session.import_foreign(list(sources), picked, self.conns, self.ssh)
-        self.save(out["data"])
-        return out["report"]
+        """Imports (the backend writes connections.json itself). Returns the report."""
+        return session.import_foreign(list(sources), picked, self.conns, self.ssh)["report"]
 
     def stored(self):
         with open(self.conns, encoding="utf-8") as f:
@@ -393,7 +391,7 @@ class ImportTest(unittest.TestCase):
         self.run_import(path)
         with open(path, "rb") as f:
             self.assertEqual(f.read(), before)
-        self.assertEqual(sorted(os.listdir(self.root)), ["1Remote.db", "connections.json", "ssh"])
+        self.assertEqual(sorted(os.listdir(self.root)), ["1Remote.db", "connections.json", "connections.json.lock", "ssh"])  # the lock file stays beside the store
 
     def test_the_ui_passes_sources_and_picks_outside_the_command_line(self):
         # File names are often server names (/proc/<pid>/cmdline is readable by other accounts).

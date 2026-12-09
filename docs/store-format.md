@@ -58,8 +58,9 @@ Read through `omaremote-session read connections` (bounded; never read whole by 
 **Resolving** (what a session uses): `DEFAULTS`, then the group's `settings` (only `SETTING_KEYS`),
 then the connection's own keys. The credential: `credential` is `custom` (the connection's own
 `username`/`domain`/`savePassword`, password under the connection's id), `inherit` (the group's set)
-or a set's id. `resolve` in bin/omaremote-session; ui/Store.qml has a copy today (see
-[backend-contract.md](backend-contract.md), "Moving down").
+or a set's id. `resolve` in bin/omaremote-session is the only implementation: a front end asks for
+resolved connections (`read resolved`, [backend-contract.md](backend-contract.md)) and does not resolve
+anything itself.
 
 **Saving** (normalising): a connection keeps only keys that differ from what it inherits from its
 group; with a credential set it keeps no `username`, `domain` or `savePassword`; the resolved-only keys
@@ -127,6 +128,5 @@ place (`write_json_atomic`). `<system>` is `ui.sync.system`, else the host name,
 
 ## Known gaps
 
-- The window writes connections.json with a fixed list of top-level keys (ui/Store.qml `write`): a
-  top-level key it does not know is dropped. The backend (`store <op>`, `store_text`) keeps them. Gone
-  when the window saves through the backend.
+- (Closed in 0.12.0: the window used to write connections.json itself with a fixed list of top-level
+  keys, dropping any other. Every writer is the backend now, and it keeps them.)

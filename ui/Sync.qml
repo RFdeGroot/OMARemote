@@ -6,7 +6,8 @@ import Quickshell.Io
 
 // Connections on every system: export and import a file by hand, or keep systems in step through
 // a folder something else syncs (Nextcloud, Syncthing, …). bin/omaremote-session does the merging
-// and prints the result; Store applies it, so connections.json keeps one writer. Who signs in
+// and writes the result into connections.json itself (under the store's lock, with every other
+// edit); this window prints the report and reloads. Who signs in
 // (user names, credential sets, passwords, extra arguments) never leaves this system.
 Singleton {
     id: root
@@ -54,7 +55,6 @@ Singleton {
 
     // ---------------------------------------------------------------- folder sync
 
-    property int startedAt: 0
     property var allow: []
     property var allowAddress: []
 
@@ -67,7 +67,6 @@ Singleton {
         }
         root.allow = allowDeletionsFrom || []
         root.allowAddress = allowAddressFor || root.allowAddress
-        root.startedAt = Store.localRevision
         root.busy = true
         runner.running = true
     }
@@ -83,9 +82,9 @@ Singleton {
         if (accept) {
             syncNow(root.allow, ids)
         } else {
-            Store.touch(ids.filter(function (i) { return i.indexOf("group:") !== 0 }))
-            Store.touchGroups(ids.filter(function (i) { return i.indexOf("group:") === 0 }).map(function (i) { return i.slice(6) }))
-            notice("Kept the addresses here; they go back to " + p[0].system, false)
+            Store.run("touch", { ids: ids.filter(function (i) { return i.indexOf("group:") !== 0 }) })
+            Store.run("touch-groups", { names: ids.filter(function (i) { return i.indexOf("group:") === 0 }).map(function (i) { return i.slice(6) }) },
+                      function () { notice("Kept the addresses here; they go back to " + p[0].system, false) })
         }
     }
 
@@ -98,8 +97,10 @@ Singleton {
         if (trashThem) {
             syncNow([p.system])
         } else {
-            Store.touch(p.ids) // newer than the deletion: they sync back to the other system
-            notice("Kept " + p.ids.length + " connections; they go back to " + p.system, false)
+            // Newer than the deletion: they sync back to the other system.
+            Store.run("touch", { ids: p.ids }, function () {
+                notice("Kept " + p.ids.length + " connections; they go back to " + p.system, false)
+            })
         }
     }
 
@@ -127,16 +128,11 @@ Singleton {
                 root.lastError = result.error
                 return
             }
-            // Edited here while it ran: what it merged is already out of date.
-            if (Store.localRevision !== root.startedAt) {
-                again.restart()
-                return
-            }
             root.lastError = ""
             root.allow = []
             root.allowAddress = []
             root.systemName = result.system || root.systemName
-            Store.applyMerged(result.data)
+            Store.read() // the merge is in connections.json already
             for (var i = 0; i < (result.purged || []).length; i++) {
                 Sessions.clearSecret("connection", result.purged[i])
                 Sessions.clearSecret("gateway", result.purged[i])
@@ -179,20 +175,25 @@ Singleton {
     }
     Connections {
         target: Store
-        function onLocalRevisionChanged() { if (root.enabled) again.restart() }
+        function onEdited() { if (root.enabled) again.restart() }
         function onLoadedChanged() { root.start() }
+        // The first read failed (or the file was unreadable for a while) and now reads: what start()
+        // does at load (purge the trash, the first round) was skipped, so it is done now.
+        function onBrokenChanged() { if (!Store.broken) root.start() }
     }
     onPausedChanged: if (!paused && enabled) again.restart()
 
     function start() {
-        if (!Store.loaded)
+        if (!Store.loaded || Store.broken)
             return
         // The trash empties itself after 30 days, sync or not.
-        var old = Store.purgeOld()
-        for (var i = 0; i < old.length; i++) {
-            Sessions.clearSecret("connection", old[i])
-            Sessions.clearSecret("gateway", old[i])
-        }
+        Store.run("purge-old", {}, function (answer) {
+            var old = answer.purged || []
+            for (var i = 0; i < old.length; i++) {
+                Sessions.clearSecret("connection", old[i])
+                Sessions.clearSecret("gateway", old[i])
+            }
+        })
         if (enabled)
             syncNow()
     }
@@ -393,12 +394,9 @@ Singleton {
         }
     }
 
-    property int importStartedAt: 0
-
     function importFrom(path) {
         if (!path.trim() || importer.running)
             return
-        root.importStartedAt = Store.localRevision
         importer.what = path.trim().replace(/^.*\//, "")
         importer.command = [Sessions.bin, "import", path.trim()]
         importer.running = true
@@ -420,13 +418,10 @@ Singleton {
                 root.notice("Import failed: " + result.error, true)
                 return
             }
-            if (Store.localRevision !== root.importStartedAt) {
-                root.notice("Changed while importing: import again", true)
-                return
-            }
-            Store.applyMerged(result.data)
+            Store.read() // the merge is in connections.json already
             // Imported connections are edits here: they reach the sync folder too.
-            Store.localRevision++
+            if (root.enabled)
+                again.restart()
             root.remember("lastImport", { what: importer.what, added: result.report.added.length,
                                           updated: result.report.updated.length })
             var said = root.summary(result.report)
@@ -460,7 +455,6 @@ Singleton {
         root.importPreview = null
         if (!p || refs.length === 0 || foreignImporter.running)
             return
-        root.importStartedAt = Store.localRevision
         foreignImporter.picked = refs
         foreignImporter.sources = p.sources
         foreignImporter.what = p.title
@@ -517,12 +511,9 @@ Singleton {
                 root.notice("Import failed: " + result.error, true)
                 return
             }
-            if (Store.localRevision !== root.importStartedAt) {
-                root.notice("Changed while importing: import again", true)
-                return
-            }
-            Store.applyMerged(result.data)
-            Store.localRevision++
+            Store.read() // the new connections are in connections.json already
+            if (root.enabled)
+                again.restart()
             var n = result.report.added.length
             root.remember("lastImport", { what: foreignImporter.what, added: n, updated: 0 })
             root.notice(n ? "Imported: " + n + " added" : "Import: nothing new", false)

@@ -1,5 +1,8 @@
 """ui/Store.qml against connections.json on disk, run in Quickshell offscreen: a file that does not
-read is never overwritten, and last-connected.json is shown without connections.json changing."""
+read is never overwritten, last-connected.json is shown without connections.json changing, and every
+edit goes through the backend (one at a time, in order; shown when the answer and the reload are in)."""
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
@@ -35,6 +38,130 @@ ShellRoot {
     Timer { id: done; interval: 600; onTriggered: Qt.quit() }
 }
 """
+
+
+OPS_SHELL = """import Quickshell
+import QtQuick
+import "store"
+ShellRoot {
+    property int waited: 0
+    property bool started: false
+    function log(what) { console.log("LOG " + what + " " + Store.connections.map(function (c) { return c.id + (c.favourite ? "*" : "") }).join(",")) }
+    Timer {
+        interval: 50; running: true; repeat: true
+        onTriggered: {
+            waited += 50
+            if (waited > 15000) { console.log("LOG timeout"); Qt.quit() }
+            if (!Store.loaded || started)
+                return
+            started = true
+            Store.failed.connect(function (text) { console.log("LOG failed-signal " + text) })
+            // Plain toggle: shown at once, before any answer.
+            Store.toggleFavourite("c1")
+            log("optimistic")
+            // Queued in this order, one at a time.
+            Store.run("upsert", { connection: { id: "", name: "New one", host: "new.example.com", protocol: "ssh", port: 22 } },
+                      function (a) { log("upsert-done " + a.id + " " + Store.get(a.id).host) })
+            Store.run("duplicate", { id: "nope" }, function (a) { log("never") }, function (a) { log("duplicate-failed " + a.error) })
+            Store.run("rename-group", { from: "Nowhere", to: "Elsewhere" })
+            Store.run("set-ui", { key: "k", value: 7 }, function (a) { log("ui-done " + Store.ui.k) })
+            Store.run("trash", { ids: ["c2"], from: "local" }, function (a) { log("trash-done " + JSON.stringify(a.dropped) + " trashed=" + Store.trashedConnections.length) })
+            done.start()
+        }
+    }
+    Timer { id: done; interval: 3500; onTriggered: {
+        var cases = JSON.parse(Quickshell.env("AFTER_MOVE"))
+        console.log("LOG moves " + JSON.stringify(cases.map(function (c) { return Store.credentialAfterMove(c[0], c[1]) })))
+        Qt.quit() } }
+}
+"""
+
+
+class StoreEdits(unittest.TestCase):
+    def test_edits_go_through_the_backend_in_order_and_show_when_they_are_in(self):
+        with tempfile.TemporaryDirectory() as d:
+            shell = os.path.join(d, "shell")
+            os.makedirs(os.path.join(shell, "store"))
+            shutil.copy(os.path.join(UI, "Store.qml"), os.path.join(shell, "store"))
+            shutil.copytree(os.path.join(UI, "js"), os.path.join(shell, "store", "js"))
+            with open(os.path.join(shell, "store", "qmldir"), "w") as f:
+                f.write("singleton Store 1.0 Store.qml\n")
+            with open(os.path.join(shell, "shell.qml"), "w") as f:
+                f.write(OPS_SHELL)
+            cfg = os.path.join(d, "config", "omaremote")
+            os.makedirs(cfg)
+            path = os.path.join(cfg, "connections.json")
+            with open(path, "w") as f:
+                json.dump({"connections": [{"id": "c1", "name": "One", "host": "one.example.com"},
+                                           {"id": "c2", "name": "Two", "host": "two.example.com"}],
+                           "credentials": [{"id": "k1", "username": "svc", "domain": "", "savePassword": False}],
+                           "groups": {"G": {"credential": "k1", "settings": {}, "modified": 1}},
+                           "unk": {"kept": True}}, f)
+            os.chmod(path, 0o600)  # a looser file is tightened by the first read, which the watch notices: one read more
+            # The backend runs `read` and `store` as commands of its own: log them, in order.
+            calls = os.path.join(d, "calls")
+            wrap = os.path.join(d, "wrap")
+            with open(wrap, "w") as f:
+                f.write('#!/bin/sh\necho "$1 $2" >> "%s"\nexec "%s" "$@"\n'
+                        % (calls, os.path.join(HERE, "..", "bin", "omaremote-session")))
+            os.chmod(wrap, 0o755)
+            cases = [[{"protocol": "rdp", "credential": "custom", "username": ""}, "G"],
+                     [{"protocol": "rdp", "credential": "custom", "username": "bob"}, "G"],
+                     [{"protocol": "ssh", "credential": "custom"}, "G"],
+                     [{"protocol": "rdp", "credential": "inherit"}, ""],
+                     [{"protocol": "rdp", "credential": "k9"}, ""],
+                     [{"protocol": "rdp", "credential": "inherit"}, "G"]]
+            env = dict(os.environ, XDG_CONFIG_HOME=os.path.join(d, "config"), QT_QPA_PLATFORM="offscreen",
+                       QT_FORCE_STDERR_LOGGING="1", XDG_RUNTIME_DIR=d, OMAREMOTE_BIN=wrap,
+                       AFTER_MOVE=json.dumps(cases))
+            proc = subprocess.run([QS, "-p", shell], env=env, capture_output=True, text=True, timeout=60)
+            log = [l.split("LOG ", 1)[1] for l in (proc.stdout + proc.stderr).splitlines() if "LOG " in l]
+            self.assertNotIn("timeout", log, proc.stderr[-1500:])
+            with open(calls) as f:
+                called = f.read().split("\n")
+            with open(path) as f:
+                data = json.load(f)
+        self.assertEqual(log[0], "optimistic c1*,c2")  # before any answer
+        done = [l for l in log if "-done" in l]
+        # In order, and each when the window shows it: the new row is there, the trash shows c2 gone.
+        self.assertEqual([l.split(" ")[0] for l in done], ["upsert-done", "ui-done", "trash-done"])
+        new_id = done[0].split(" ")[1]
+        self.assertTrue(new_id.startswith("c-"))
+        self.assertIn(" new.example.com ", done[0])
+        self.assertIn("duplicate-failed no such connection", " ".join(log))
+        self.assertIn("failed-signal no such connection", " ".join(log))
+        self.assertIn("failed-signal no such group", " ".join(log))
+        self.assertIn("ui-done 7", " ".join(log))
+        self.assertIn('trash-done [] trashed=1', " ".join(log))
+        # The file: every edit is there, the favourite too, and what the window does not know stays.
+        self.assertEqual([c["id"] for c in data["connections"]], ["c1", new_id])
+        self.assertTrue(data["connections"][0]["favourite"])
+        self.assertEqual(data["ui"]["k"], 7)
+        self.assertEqual(data["unk"], {"kept": True})
+        self.assertEqual(data["trash"][0]["connection"]["id"], "c2")
+        # One edit at a time, in the order asked for; one reload for all of them, not one each.
+        edits = [c for c in called if c.startswith("store ")]
+        self.assertEqual(edits, ["store toggle-favourite", "store upsert", "store duplicate", "store rename-group",
+                                 "store set-ui", "store trash"])
+        reads = [i for i, c in enumerate(called) if c == "read resolved"]
+        last_edit = max(i for i, c in enumerate(called) if c.startswith("store "))
+        self.assertEqual(len([i for i in reads if i > last_edit]), 1)
+        self.assertEqual(len([i for i in reads if i < called.index("store toggle-favourite")]), 1)
+        # What the editor previews for a move is what the backend does.
+        moves = [l for l in log if l.startswith("moves ")][0]
+        theirs = json.loads(moves.split(" ", 1)[1])
+        session = backend()
+        groups = {"G": {"credential": "k1", "settings": {}}}
+        ours = [session.store_credential_after_move(c, name, {"groups": groups, "credentials": []}) for c, name in cases]
+        self.assertEqual(theirs, ours)
+
+
+def backend():
+    loader = importlib.machinery.SourceFileLoader("session_store_view", os.path.join(HERE, "..", "bin", "omaremote-session"))
+    spec = importlib.util.spec_from_loader("session_store_view", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
 
 
 @unittest.skipUnless(QS, "needs quickshell (qs)")
@@ -175,8 +302,8 @@ class StoreFile(unittest.TestCase):
         def flaky(cfg):
             bin_ = os.path.join(os.path.dirname(os.path.dirname(cfg)), "flaky")
             with open(bin_, "w") as f:
-                # The first two: the start's own read, and the one its chmod of the file brings.
-                f.write('#!/bin/sh\nif [ "$1 $2" = "read connections" ] && [ ! -e "$0.2" ]; then\n'
+                # The first two reads fail (the start's own, and the first retry).
+                f.write('#!/bin/sh\nif [ "$1 $2" = "read resolved" ] && [ ! -e "$0.2" ]; then\n'
                         '  [ -e "$0.1" ] && touch "$0.2" || touch "$0.1"; exit 1\nfi\nexec "$REAL_BIN" "$@"\n')
             os.chmod(bin_, 0o755)
             self.bin = bin_

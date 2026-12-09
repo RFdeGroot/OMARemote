@@ -38,7 +38,12 @@ Rectangle {
         cred = next
     }
 
+    // A save is on its way (Body.saving): Save does nothing and looks it.
+    property bool saving: false
+
     function save() {
+        if (saving)
+            return
         if (!String(cred.username || "").trim()) {
             error = "A credential set needs a user name."
             userField.forceActiveFocus()
@@ -176,7 +181,7 @@ Rectangle {
                 font.pixelSize: Theme.small
             }
             ActionButton { text: "Cancel"; hint: "esc"; onClicked: root.cancelled() }
-            ActionButton { primary: true; text: "Save"; hint: "ctrl+s"; onClicked: root.save() }
+            ActionButton { primary: true; text: "Save"; hint: "ctrl+s"; enabled_: !root.saving; onClicked: root.save() }
         }
     }
 }

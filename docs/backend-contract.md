@@ -34,20 +34,20 @@ top of bin/omaremote-session lists every argument.
 | --- | --- |
 | `paths` | `{runtime, changes, connections}`: where the front end watches. |
 | `read connections` | `{exists, data}` or `{error, broken, copied}`: the store as saved, bounded. |
-| `read resolved` | `{exists, data, connections, trash, quick}`: what `read connections` answers (`data`), plus the connections, the trash entries (`trashedAt`, `trashedFrom`) and the quick connections (`quick: true`) resolved as ui/Store.qml's `resolve` does: defaults, the group's settings, the own values, the port, `lastConnected` merged with last-connected.json, and where the password lives (`credentialSource`, `secretKind`, `secretId`). A separate answer, so `read connections` (the bar plugin's) stays as it is. Same bounds and errors as `read connections`. |
+| `read resolved` | `{exists, data, connections, trash, quick, blank}`: what `read connections` answers (`data`), plus the connections, the trash entries (`trashedAt`, `trashedFrom`) and the quick connections (`quick: true`) resolved: defaults, the group's settings, the own values, the port, `lastConnected` merged with last-connected.json, and where the password lives (`credentialSource`, `secretKind`, `secretId`); and `blank`: `{group name: connection}` ("" for none), a new connection as the editor starts it in that group (id empty, the group's settings and credential set applied). A front end has no copy of the defaults or of the resolving: this is the only place. A separate answer, so `read connections` (the bar plugin's) stays as it is. Same bounds and errors as `read connections`. Every read of the store also makes connections.json 0600 and its folder 0700 when they are looser (an ordinary file of this user's, never through a link). |
 | `read favourites` / `read last-connected` / `read log <session>` | Bounded reads of the other files. |
-| `store <op>` | One edit of connections.json (below). The arguments are one JSON object on stdin (at most 1 MiB; never on the command line), the answer one line: `{"ok": true, ...}` (exit 0) or `{"ok": false, "error": "..."}` (exit 1). |
+| `store <op>` | One edit of connections.json (below); the only way a front end changes it. The arguments are one JSON object on stdin (at most 1 MiB; never on the command line), the answer one line: `{"ok": true, ...}` (exit 0) or `{"ok": false, "error": "..."}` (exit 1). |
 | `launch <id> [--tab WxH@scale]` | Starts a session (by id only: a name would be on the command line); `--tab`: drawn by the front end's view (below). Runs as the session's supervisor. |
 | `list` | The running and recent sessions (below). |
 | `stop <session>` / `forget <session>` | Disconnect; drop a finished one from the list. |
 | `view <session> tab\|window [pid]` | Where a session is shown now. |
 | `args <id>` | The FreeRDP arguments, password redacted (for the log view). |
 | `secret set\|clear\|has [credential\|gateway] <id>` | Keyring passwords; `set` reads stdin. |
-| `export <path>` / `import <path>` | A manual export; import prints the merge report. |
-| `sync` | One sync round: `{data, report, purged, system, folder}`. The front end applies `data` and shows `report`. `pendingDeletions` / `pendingAddress` wait for the user; then run `sync` again with what the user allowed in the environment, as JSON lists: `OMAREMOTE_ALLOW_DELETIONS` (system names) and `OMAREMOTE_ALLOW_ADDRESS` (connection ids, `group:<name>`). The `--allow-*` flags exist for tests only: never put these names on a command line. |
+| `export <path>` / `import <path>` | A manual export; import merges the file into connections.json itself (under the store lock, from the file as it is then) and prints `{report}`. |
+| `sync` | One sync round. It writes the merge into connections.json itself, under the store lock: the folder is touched first, with no lock held (the other systems' files read, this system's own file refreshed), then, inside the lock, the file is read again and the merge written back, only when it changed something (every key the merge does not touch stays; a file that does not read, or a merge that would not read back, is never written and the answer is `{"error"}`, exit 1). Answer `{report, purged, system, folder}`: the front end shows `report`, clears the keyring passwords of `purged` and reloads. `pendingDeletions` / `pendingAddress` wait for the user; then run `sync` again with what the user allowed in the environment, as JSON lists: `OMAREMOTE_ALLOW_DELETIONS` (system names) and `OMAREMOTE_ALLOW_ADDRESS` (connection ids, `group:<name>`). The `--allow-*` flags exist for tests only: never put these names on a command line. |
 | `system-name` | This system's name in the sync folder. |
 | `watch-folder <dir>` | Long-running: a line per `*.omaremote.json` that arrives or changes. |
-| `import-sources` / `import-scan` / `import-foreign` | Import from other clients (Remmina, ~/.ssh/config, …); sources through `OMAREMOTE_IMPORT_SOURCES`. |
+| `import-sources` / `import-scan` / `import-foreign` | Import from other clients (Remmina, ~/.ssh/config, …); sources through `OMAREMOTE_IMPORT_SOURCES`. `import-foreign` writes the new connections itself, as `import` does, and prints `{report}`. |
 | `pick folder\|open\|save\|key\|import\|1remote` | The desktop's file chooser through the portal; `{path}`, `""` when cancelled. |
 | `ssh-keys` / `ssh-config` | Keys in ~/.ssh and the agent; write ~/.ssh/omaremote.conf. |
 | `self` | Ids of Gliff connections that reach this computer. |
@@ -61,8 +61,19 @@ answer is `ok: false` and, as with `read`, a copy is kept in `connections.json.b
 know stays, at every level, top-level ones too. Two writers (a window, a second front end) lose nothing. An
 edit that would take the file over a `STORE_MAX_*` count, or 16 MiB, is refused. Ids are made by the backend
 (`c-…`, `q-…`, `k-…`) and returned. Arguments not named below, wrong types, text over `LIMITS`, and ids that
-are not `ID_RE` are refused. `ui/Store.qml` has the same functions today (the parity tests in
-tests/test_store_ops.py run both); the answer is what the function returned.
+are not `ID_RE` are refused. `sync`, `import` and `import-foreign` write through the same lock and the
+same checks (`store_transaction`).
+
+**What a front end does with an answer.** `ok: true`: the edit is on disk; reload (`read resolved`) and
+show it. `ok: false`: nothing was written (every check comes before the write, and what is written is read
+back through the reader's checks first), so the front end says so with the error text, the way it shows any
+store error (the Omarchy window: the notice bar, "Not saved: …"), keeps what the user was doing (an open
+editor stays open) and reloads. A save that makes several edits in a row (a credential set, then the connection; a rename, then the group's settings) can fail part-way: the front end updates its editor from the reload (the set that was made is the one it holds, the group has its new name) so a retry does not repeat the first step, ignores a second Save while one is on its way, and only closes or selects when the user is still in that editor. No answer, or an exit that says nothing (the process died, was killed, the
+answer was cut): it is not known whether the write happened; the front end treats it as a failure and
+the reload shows which. One edit at a time per front end, in the order asked for (a second one reads the
+file the first one left); the lock makes two front ends safe too. Only plain toggles (a favourite, a `ui`
+value) are worth showing before the answer; the reload confirms or corrects them. ui/Store.qml (`run`) is
+the reference.
 
 | Op | Arguments | Answer (besides `ok`) |
 | --- | --- | --- |
@@ -101,10 +112,20 @@ fits `ANSWER_LIMITS["store"]`. A failed fsync of the folder after the rename sti
 in place). `read resolved` leaves out an entry it cannot resolve; a file it cannot read at all answers
 `{"error", "broken": true}` as `read connections` does.
 
-Where Store.qml returns nothing for a target that is not there (`duplicate`, `restore`, `save-quick` of an
-id that does not exist) the answer is `ok: false` and the file is not written. An op that changes nothing
-(`create-group` of one that is there, `touch-groups` with no names, `move-to-group` of connections already
-there, `purge-old` with nothing old) answers `ok` and does not write.
+A target that is not there (`duplicate`, `restore`, `save-quick` of an id that does not exist, a
+`rename-group` of a group that is not there) answers `ok: false`. An op that changes nothing answers `ok`
+and does not write: `create-group` of one that is there, `touch` and `touch-groups` that name nothing
+here, `toggle-favourite` of an id that is not there, `set-not-this-computer` already so, `set-ui` with the
+value it has, `forget-quick` and `purge` of what is not there, `move-to-group` of connections already
+there, `purge-old` with nothing old.
+
+Settled behaviour (0.12.0): `duplicate` drops the original's `aliases` and names a copy of a connection
+without a name "<host> (copy)" ("Connection (copy)" without a host either); `rename-group` refuses a group
+that is not there (one that only its connections name counts as there) and a name another group has
+already, whatever its case; `quick-connect` compares ports as numbers (a hand-edited `"3389"` is 3389).
+Kept: `move-to-group` sets a connection's credential as dragging it does, `remove-credential` does not
+stamp `modified`, `purge-old` also prunes the tombstones older than 30 days, and credential sets keep
+their order (a set saved under an id that is there twice replaces both, at the later one's place).
 
 ### Desktop-specific (Omarchy and Hyprland today)
 
@@ -142,7 +163,7 @@ one implementation. What the Omarchy front end still does itself:
 
 | Where | What | Target |
 | --- | --- | --- |
-| ui/Store.qml | Every edit of the store: resolve, normalize, upsert, duplicate, trash/restore/purge, groups (create, rename, delete, move), credential sets, favourites, quick connections; and the write itself (FileView). `DEFAULTS`, `SETTING_KEYS` and `LOCAL_KEYS` are copied there. | Backend store commands (JSON on stdin; step 1a): `store <op>` and `read resolved` exist and are tested equal to Store.qml; the window still makes its own edits until it switches over. After that the backend is the only writer of connections.json. |
+| ui/Store.qml | Done (0.12.0): it holds no copy of the defaults, the settings lists or the resolving, and writes nothing. Edits are `store <op>` (queued, one at a time), the view is `read resolved`. What stays is reading: lookups in what was read (`group`, `credential`, `groups`, `membersOf`, `credentialUsers`, `notThisComputer`), the limits check before an edit (`full`, `groupFull`) and `credentialAfterMove`, the editor's preview of the rule `store_credential_after_move` applies (tests/test_store.py checks they agree). | The backend is the only writer of connections.json. |
 | ui/Sync.qml | When to sync (timers, the folder watch, retry), the confirmations of a round. | Most stays: it is small and only calls `sync`. The confirmation flow is written down here so a second front end does the same. |
 | ui/Sessions.qml | Calls `list`/`stop`/`secret`; bell, notifications, the shell's directory. | Stays per front end (notifications and sound are the desktop's); nothing of the store. |
 | ui/js/*.js | Formatting, contrast, limits: plain JavaScript, no Quickshell. | Shared as they are by any QML front end. |

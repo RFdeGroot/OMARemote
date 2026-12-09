@@ -80,11 +80,12 @@ FocusScope {
         var who = spec.username ? (spec.domain ? spec.domain + "\\" : "") + spec.username + "@" : ""
         var defaultPort = Format.defaultPort(spec.protocol)
         // A whole connection (a blank one with what was typed), so the detail pane reads like any other.
-        var row = Store.resolve(Object.assign(Store.blankIn(""), {
+        var row = Object.assign(Store.blankIn(""), {
             id: root.quickRowId, protocol: spec.protocol, host: spec.host, port: spec.port,
             username: spec.username, domain: spec.domain, group: "", credential: "custom",
+            credentialSource: "custom", secretKind: "connection", secretId: root.quickRowId,
             name: "Connect to " + who + spec.host + (spec.port !== defaultPort ? ":" + spec.port : "")
-        }))
+        })
         row.quickRow = true
         return [row].concat(root.listed)
     }
@@ -160,6 +161,8 @@ FocusScope {
     Connections {
         target: Store
         function onLoadedChanged() { root.keepSelection() }
+        // An edit the backend refused (or could not do): nothing was saved, and the window reloads.
+        function onFailed(text) { root.say("Not saved: " + text, true) }
     }
     onSelectedIdChanged: {
         deleteArmed = false
@@ -192,11 +195,25 @@ FocusScope {
         var spec = root.quickSpec
         if (!spec)
             return
-        var id = Store.quickConnect(spec)
-        query = ""
-        selectedId = id
-        quickLaunch.target = id
-        quickLaunch.restart()
+        quickThenConnect(spec)
+    }
+    // A quick connection is made (the answer brings its id), the window shows it, then it is connected.
+    // Only what the backend takes (the search field's spec also says whether the port was typed).
+    function cleanSpec(spec) {
+        var clean = {}
+        var keys = ["protocol", "host", "port", "username", "domain", "credential", "sshKey"]
+        for (var i = 0; i < keys.length; i++)
+            if (spec[keys[i]] !== undefined && spec[keys[i]] !== null)
+                clean[keys[i]] = spec[keys[i]]
+        return clean
+    }
+    function quickThenConnect(spec) {
+        Store.run("quick-connect", { spec: cleanSpec(spec) }, function (answer) {
+            query = ""
+            selectedId = answer.id
+            quickLaunch.target = answer.id
+            quickLaunch.restart()
+        })
     }
     Timer { id: quickLaunch; property string target: ""; interval: 200; onTriggered: root.connect(target) }
 
@@ -493,11 +510,7 @@ FocusScope {
             }))
             return
         }
-        var id = Store.quickConnect(spec)
-        query = ""
-        selectedId = id
-        quickLaunch.target = id
-        quickLaunch.restart()
+        quickThenConnect(spec)
     }
 
     // Saving a quick connection: the editor opens on it as a new connection; once saved, the quick
@@ -506,9 +519,10 @@ FocusScope {
     function saveQuickSelected() {
         if (!selected || !selected.quick)
             return
-        var c = JSON.parse(JSON.stringify(Store.quick.filter(function (q) { return q.id === selected.id })[0]))
+        var c = JSON.parse(JSON.stringify(selected))
         savingQuick = c.id
         delete c.used
+        delete c.quick
         c.id = ""
         closePanels()
         editing = true
@@ -520,7 +534,15 @@ FocusScope {
         root.takeKeys()
     }
 
+    // A save in flight (the editor closes when the answer and the reload are in): a second one
+    // (Enter held, a double click) is ignored, or a new connection would be made twice. The panels
+    // read it to disable their Save buttons.
+    property bool saving: false
+    // Counts every opening and closing of an editor: what finishes later only closes or selects
+    // when the user is still in the editor it saved from (Esc, or another panel, since: not).
+    property int panelSerial: 0
     function closePanels() {
+        panelSerial++
         editing = false
         editingGroup = ""
         editingCredential = ""
@@ -538,48 +560,94 @@ FocusScope {
         credentialEditor.load(id ? Store.credential(id) : { username: "", domain: "", savePassword: true })
     }
 
-    // A credential set made from the fields of an editor; returns its id.
-    function createCredential(username, domain, savePassword, password) {
-        var id = Store.upsertCredential({ username: username, domain: domain, savePassword: savePassword })
-        if (savePassword && password !== "")
-            Sessions.setSecret("credential", id, password)
-        return id
+    // A credential set made from the fields of an editor; done(id) once it is saved.
+    function createCredential(username, domain, savePassword, password, done) {
+        Store.run("upsert-credential", { credential: { username: username, domain: domain, savePassword: !!savePassword } },
+                  function (answer) {
+            if (savePassword && password !== "")
+                Sessions.setSecret("credential", answer.id, password)
+            done(answer.id)
+        }, function () { root.saving = false })
     }
 
     // from: the name it had ("" for a new group); a different name renames it.
     function saveGroup(from, name, credential, newCredential, settings, apply) {
+        if (saving)
+            return
         var full = (from === "" ? Store.groupFull(name) : "") // a rename makes no more of them
             || (credential === "new" ? Store.credentialsFull() : "")
         if (full) {
             say(full, true)
             return
         }
-        if (credential === "new")
-            credential = createCredential(newCredential.username, newCredential.domain,
-                                          newCredential.savePassword, newCredential.password)
-        if (from === "")
-            Store.createGroup(name)
-        else
-            Store.renameGroup(from, name)
-        Store.setGroup(name, credential, settings, apply && from !== "")
-        var moving = pendingGroupMove
-        pendingGroupMove = []
-        finishEdit()
-        if (moving.length > 0) {
-            moveToGroup(moving, name)
-            return
+        saving = true
+        var serial = panelSerial
+        var created = ""
+        // A step failed after an earlier one went through: the editor is made to say what is true
+        // now (the set exists, the group has its new name), so trying again does not repeat it.
+        var failedLater = function () {
+            saving = false
+            if (serial !== panelSerial)
+                return
+            if (created !== "")
+                groupEditor.credential = created
+            if (from !== "" && from !== name && (Store.groups.indexOf(name) >= 0 || Store.groupSettings[name])) {
+                groupEditor.originalName = name
+                editingGroup = name
+            }
         }
-        say(from === "" ? "Made group " + name
-            : (from !== name ? "Renamed " + from + " to " + name : "Saved group " + name)
-              + (apply && Store.membersOf(name) > 0 ? ", applied to " + Store.membersOf(name) + " connections" : ""))
+        // The credential set first (its id is the group's), then the group, then what follows it.
+        var saveWith = function (credentialId) {
+            var first = from === "" ? ["create-group", { name: name }] : ["rename-group", { from: from, to: name }]
+            Store.run(first[0], first[1], function () {
+                // The rename is on disk and shown: a failure of the next step starts from there.
+                if (from !== "" && from !== name && serial === panelSerial) {
+                    groupEditor.originalName = name
+                    editingGroup = name
+                }
+                Store.run("set-group", { name: name, credential: credentialId, settings: settings,
+                                         applyToMembers: !!(apply && from !== "") }, function () {
+                    saving = false
+                    var moving = pendingGroupMove
+                    var here = serial === panelSerial
+                    if (here) {
+                        pendingGroupMove = []
+                        finishEdit()
+                    }
+                    if (here && moving.length > 0) {
+                        moveToGroup(moving, name)
+                        return
+                    }
+                    say(from === "" ? "Made group " + name
+                        : (from !== name ? "Renamed " + from + " to " + name : "Saved group " + name)
+                          + (apply && Store.membersOf(name) > 0 ? ", applied to " + Store.membersOf(name) + " connections" : ""))
+                }, failedLater)
+            }, failedLater)
+        }
+        if (credential === "new")
+            createCredential(newCredential.username, newCredential.domain, newCredential.savePassword,
+                             newCredential.password, function (id) {
+                created = id
+                saveWith(id)
+            })
+        else
+            saveWith(credential)
     }
 
     function deleteGroup(name) {
-        var n = Store.deleteGroup(name)
-        if (filter === "group:" + name)
-            filter = "all"
-        finishEdit()
-        say("Deleted group " + name + (n > 0 ? "; its " + n + (n === 1 ? " connection is" : " connections are") + " in no group now" : ""))
+        if (saving)
+            return
+        saving = true
+        var serial = panelSerial
+        Store.run("delete-group", { name: name }, function (answer) {
+            saving = false
+            var n = answer.count
+            if (filter === "group:" + name)
+                filter = "all"
+            if (serial === panelSerial)
+                finishEdit()
+            say("Deleted group " + name + (n > 0 ? "; its " + n + (n === 1 ? " connection is" : " connections are") + " in no group now" : ""))
+        }, function () { saving = false })
     }
 
     function dragFrom(id) {
@@ -632,82 +700,125 @@ FocusScope {
             if (c)
                 before[c.id] = c.credentialSource || ""
         }
-        var moved = Store.moveToGroup(ids, name)
-        if (moved.length === 0)
-            return
-        var what = moved.length === 1 ? (moved[0].name || moved[0].host) : moved.length + " connections"
-        var after = Store.get(moved[0].id)
-        var signIn = ""
-        if (moved.length === 1 && after && after.protocol !== "ssh" && after.protocol !== "gliff") {
-            if (moved[0].credential === "inherit" && after.username)
-                signIn = "; signs in as " + (after.domain ? after.domain + "\\" : "") + after.username
-            else if (before[moved[0].id] === "group" && moved[0].credential === "custom")
-                signIn = "; asks for credentials when connecting"
-        }
-        say((name ? "Moved " + what + " to " + name : "Took " + what + " out of its group") + signIn)
+        Store.run("move-to-group", { ids: ids, name: name }, function (answer) {
+            if (answer.moved.length === 0)
+                return
+            // `only` is the one that moved, as it is now (name, host, credential).
+            var one = answer.only
+            var what = one ? (one.name || one.host) : answer.moved.length + " connections"
+            var after = one ? Store.get(answer.moved[0]) : null
+            var signIn = ""
+            if (one && after && after.protocol !== "ssh" && after.protocol !== "gliff") {
+                if (one.credential === "inherit" && after.username)
+                    signIn = "; signs in as " + (after.domain ? after.domain + "\\" : "") + after.username
+                else if (before[answer.moved[0]] === "group" && one.credential === "custom")
+                    signIn = "; asks for credentials when connecting"
+            }
+            say((name ? "Moved " + what + " to " + name : "Took " + what + " out of its group") + signIn)
+        })
     }
 
     function saveCredential(cred, password, passwordTouched) {
-        var id = Store.upsertCredential(cred)
-        if (!cred.savePassword)
-            Sessions.clearSecret("credential", id)
-        else if (passwordTouched && password !== "")
-            Sessions.setSecret("credential", id, password)
-        say("Saved " + Store.credentialLabel(cred))
-        finishEdit()
+        if (saving)
+            return
+        saving = true
+        var serial = panelSerial
+        var set = { id: cred.id, username: cred.username, domain: cred.domain, savePassword: !!cred.savePassword }
+        Store.run("upsert-credential", { credential: set }, function (answer) {
+            saving = false
+            var id = answer.id
+            if (!cred.savePassword)
+                Sessions.clearSecret("credential", id)
+            else if (passwordTouched && password !== "")
+                Sessions.setSecret("credential", id, password)
+            say("Saved " + Store.credentialLabel(cred))
+            if (serial === panelSerial)
+                finishEdit()
+        }, function () { saving = false })
     }
 
     function deleteCredential(id) {
+        if (saving)
+            return
+        saving = true
+        var serial = panelSerial
         var label = Store.credentialLabel(Store.credential(id))
-        Sessions.clearSecret("credential", id)
-        Store.removeCredential(id)
-        say("Removed " + label)
-        finishEdit()
+        Store.run("remove-credential", { id: id }, function () {
+            saving = false
+            Sessions.clearSecret("credential", id)
+            say("Removed " + label)
+            if (serial === panelSerial)
+                finishEdit()
+        }, function () { saving = false })
     }
 
     function saveEdit(c, password, passwordTouched, gatewayPassword, gatewayPasswordTouched) {
+        if (saving)
+            return
         if (Store.full(c)) {
             say(Store.full(c), true)
             return
         }
-        if (c.credential === "new")
-            c.credential = createCredential(c.username.trim(), String(c.domain || "").trim(), !!c.savePassword, password)
+        saving = true
+        var serial = panelSerial
         // Whether a gateway password was saved before this edit: only then can there be one to clear.
         var before = c.id ? Store.get(c.id) : null
         var hadGatewayPassword = !!before && !!before.gatewaySavePassword
-        var id = Store.upsert(c)
-        if (savingQuick !== "") {
-            Store.forgetQuick(savingQuick)
-            savingQuick = ""
+        var save = function (onFail) {
+            // A quick connection kept as an ordinary one is one edit: saved, and gone from the quick ones.
+            var saving_ = savingQuick
+            var args = saving_ !== "" ? { id: saving_, connection: c } : { connection: c }
+            Store.run(saving_ !== "" ? "save-quick" : "upsert", args, function (answer) {
+                saving = false
+                var id = answer.id
+                if (savingQuick === saving_)
+                    savingQuick = ""
+                if (connectAfterSave) {
+                    connectAfterSave = false
+                    quickLaunch.target = id
+                    quickLaunch.restart()
+                }
+                if (c.credential !== "custom" || !c.savePassword)
+                    Sessions.clearSecret("connection", id) // no password of its own any more
+                else if (passwordTouched && password !== "")
+                    Sessions.setSecret("connection", id, password)
+                if (!c.gatewaySavePassword || !String(c.gateway || "").trim()) {
+                    if (hadGatewayPassword)
+                        Sessions.clearSecret("gateway", id)
+                }
+                else if (gatewayPasswordTouched && gatewayPassword !== "")
+                    Sessions.setSecret("gateway", id, gatewayPassword)
+                say("Saved " + (c.name || c.host))
+                // Only while the user is still in this editor: after Esc, or in another panel, the
+                // save is done and said, and nothing else moves under them.
+                if (serial !== panelSerial)
+                    return
+                if (query !== "" && !Format.matches(c, query))
+                    query = ""
+                if (filter !== "all" && filter !== "favourites" && filter !== "group:" + c.group)
+                    filter = "all"
+                selectedId = id
+                finishEdit()
+            }, onFail || function () { saving = false })
         }
-        if (connectAfterSave) {
-            connectAfterSave = false
-            quickLaunch.target = id
-            quickLaunch.restart()
-        }
-        if (c.credential !== "custom" || !c.savePassword)
-            Sessions.clearSecret("connection", id) // no password of its own any more
-        else if (passwordTouched && password !== "")
-            Sessions.setSecret("connection", id, password)
-        if (!c.gatewaySavePassword || !String(c.gateway || "").trim()) {
-            if (hadGatewayPassword)
-                Sessions.clearSecret("gateway", id)
-        }
-        else if (gatewayPasswordTouched && gatewayPassword !== "")
-            Sessions.setSecret("gateway", id, gatewayPassword)
-        if (query !== "" && !Format.matches(c, query))
-            query = ""
-        if (filter !== "all" && filter !== "favourites" && filter !== "group:" + c.group)
-            filter = "all"
-        selectedId = id
-        say("Saved " + (c.name || c.host))
-        finishEdit()
+        if (c.credential === "new")
+            createCredential(c.username.trim(), String(c.domain || "").trim(), !!c.savePassword, password, function (credId) {
+                c.credential = credId
+                // If the save fails, the editor holds the set that was made: trying again reuses it.
+                save(function () {
+                    saving = false
+                    if (serial === panelSerial)
+                        editor.set("credential", credId)
+                })
+            })
+        else
+            save()
     }
 
     function deleteSelected() {
         if (selected && selected.quick) {
-            Store.forgetQuick(selected.id)
-            say("Forgot " + selected.host)
+            var host = selected.host
+            Store.run("forget-quick", { id: selected.id }, function () { say("Forgot " + host) })
             return
         }
         if (!selected)
@@ -722,19 +833,22 @@ FocusScope {
         var c = selected
         deleteArmed = false
         if (inTrash) {
-            Sessions.clearSecret("connection", c.id)
-            Sessions.clearSecret("gateway", c.id)
-            Store.purge(c.id)
-            say("Deleted " + (c.name || c.host) + " for good")
+            Store.run("purge", { id: c.id }, function () {
+                Sessions.clearSecret("connection", c.id)
+                Sessions.clearSecret("gateway", c.id)
+                say("Deleted " + (c.name || c.host) + " for good")
+            })
             return
         }
         // The trash keeps it 30 days, keyring password included (the oldest go when it is full).
-        var dropped = Store.trashConnections([c.id], "local")
-        for (var i = 0; i < dropped.length; i++) {
-            Sessions.clearSecret("connection", dropped[i])
-            Sessions.clearSecret("gateway", dropped[i])
-        }
-        say("Moved " + (c.name || c.host) + " to Recently deleted (5, then r restores it)")
+        Store.run("trash", { ids: [c.id], from: "local" }, function (answer) {
+            var dropped = answer.dropped || []
+            for (var i = 0; i < dropped.length; i++) {
+                Sessions.clearSecret("connection", dropped[i])
+                Sessions.clearSecret("gateway", dropped[i])
+            }
+            say("Moved " + (c.name || c.host) + " to Recently deleted (5, then r restores it)")
+        })
     }
 
     function restoreSelected() {
@@ -746,8 +860,7 @@ FocusScope {
             say(full, true)
             return
         }
-        Store.restore(c.id)
-        say("Restored " + (c.name || c.host))
+        Store.run("restore", { id: c.id }, function () { say("Restored " + (c.name || c.host)) })
     }
 
     function duplicateSelected() {
@@ -759,8 +872,10 @@ FocusScope {
             say(Store.full({ group: selected.group }), true)
             return
         }
-        selectedId = Store.duplicate(selected.id)
-        say("Duplicated")
+        Store.run("duplicate", { id: selected.id }, function (answer) {
+            selectedId = answer.id
+            say("Duplicated")
+        })
     }
 
     Timer { id: noticeTimer; interval: 4000; onTriggered: root.notice = "" }
@@ -907,8 +1022,8 @@ FocusScope {
             else if (action === "edit" || action === "groupSettings")
                 saveQuickSelected()
             else if (action === "delete") {
-                Store.forgetQuick(selected.id)
-                say("Forgot " + selected.host)
+                var forgotten = selected.host
+                Store.run("forget-quick", { id: selected.id }, function () { say("Forgot " + forgotten) })
             } else
                 say("Save it as a connection first: s")
             return
@@ -1266,6 +1381,7 @@ FocusScope {
                 }
                 Editor {
                     id: editor
+                    saving: root.saving
                     anchors.fill: parent
                     visible: root.editing
                     focus: root.editing
@@ -1276,6 +1392,7 @@ FocusScope {
                 }
                 GroupEditor {
                     id: groupEditor
+                    saving: root.saving
                     anchors.fill: parent
                     visible: root.editingGroup !== ""
                     focus: visible
@@ -1287,6 +1404,7 @@ FocusScope {
                 }
                 CredentialEditor {
                     id: credentialEditor
+                    saving: root.saving
                     anchors.fill: parent
                     visible: root.editingCredential !== ""
                     focus: visible
@@ -1964,11 +2082,13 @@ FocusScope {
         else if (parts[0] === "quickset") quickCard[parts[1]] = parts[2] === "true" ? true : parts.slice(2).join(":")
         else if (a === "drag") { draggingId = selectedId; dragProxy.x = 140; dragProxy.y = 250 }
         else if (parts[0] === "move") moveToGroup([selectedId], parts.slice(1).join(":"))
-        else if (parts[0] === "renamegroup") Store.renameGroup(parts[1], parts[2])
+        else if (parts[0] === "renamegroup") Store.run("rename-group", { from: parts[1], to: parts[2] })
         else if (parts[0] === "deletegroup") deleteGroup(parts[1])
         else if (parts[0] === "gname") groupEditor.name = parts.slice(1).join(":")
         else if (a === "movenew") chooseGroup(newGroup)
-        else if (parts[0] === "quickentry") selectedId = Store.quickConnect(Format.quickSpec(parts.slice(1).join(":"), true))
+        else if (parts[0] === "quickentry")
+            Store.run("quick-connect", { spec: cleanSpec(Format.quickSpec(parts.slice(1).join(":"), true)) },
+                      function (answer) { selectedId = answer.id })
         else if (a === "gvfscard") gvfsFor = selectedId
         else if (a === "filescard") { Sessions.mountedFiles = [selectedId]; filesAsk = [selectedId] }
         else if (a === "settingsend") settingsPanel.scrollToEnd()

@@ -102,7 +102,7 @@ SESSION_APP_ID = "omaremote-session"
 CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
 CONFIG_DIR = os.path.join(CONFIG_HOME, APP)
 CONNECTIONS = os.path.join(CONFIG_DIR, "connections.json")
-# When each connection was last up ({id: seconds}): the UI is the only writer of connections.json.
+# When each connection was last up ({id: seconds}): connections.json is written only by the store edits, not by the supervisor.
 LAST_CONNECTED = os.path.join(CONFIG_DIR, "last-connected.json")
 
 
@@ -367,10 +367,10 @@ def mark_connected(conn_id, path=LAST_CONNECTED):
 # Syncthing, …): each system writes only its own file, so none overwrites another, and merges the
 # rest. Per connection and group the newest change wins (`modified`, ms). Deletions travel as
 # tombstones and land in the trash, never straight out; a file that would trash many at once is
-# held back for the UI to confirm. The UI stays the only writer of connections.json: the commands
-# below print what to apply.
+# held back for the UI to confirm. The commands below write the merge into connections.json
+# themselves, under the store lock (`store_transaction`, the same as every edit), and print the report.
 
-# Never leaves this machine (keep in step with localKeys in ui/Store.qml).
+# Never leaves this machine.
 # "Ignore certificate" and the security level are local too: a sync file must never be able to turn
 # off the server checks of a connection that signs in here. Nor switch on signing in again by
 # itself (unlockAfter).
@@ -479,7 +479,7 @@ def _with_aliases(new, *others):
     return new
 
 
-# Connection ids as OMARemote makes them (Store.newId: "c-" and base 36); others' ids look the same.
+# Connection ids as OMARemote makes them ("c-" and base 36); others' ids look the same.
 # Never a leading "-": ids go on command lines (omaremote open <id>, qs ipc … open <id>), where one
 # would read as an option.
 ID_RE = re.compile(r"^(?!-)[A-Za-z0-9_-]{1,64}$")
@@ -1142,31 +1142,12 @@ def _same_content(a, b):
     return strip(a) == strip(b)
 
 
-def sync_folder(path=CONNECTIONS, now=None, allow_deletions=(), allow_address=()):
-    """One sync round: refreshes this system's file in the folder, merges everyone else's.
-    Returns {"data", "report", "purged", "system", "folder"} for the UI to apply."""
-    now = now if now is not None else now_ms()
-    raw = load_raw(path)
-    settings = (raw.get("ui") or {}).get("sync") or {}
-    folder = os.path.expanduser((settings.get("folder") or "").strip())
-    if not folder:
-        raise ValueError("no sync folder set")
-    if not os.path.isdir(folder):
-        raise ValueError(f"the sync folder does not exist: {folder}")
-    system = system_name(raw)
-    data = {k: raw.get(k) for k in ("connections", "groups", "trash", "deleted", "deletedGroups") if raw.get(k) is not None}
-    purged = purge_trash(data, now)
-    mine = portable(data, system, "sync", now)
-    own = os.path.join(folder, system + SYNC_SUFFIX)
-    try:
-        # Under the limit others read it with: anything larger is rewritten, never held whole.
-        theirs = read_json_file(own, follow=False, limit=SYNC_PEER_MAX_BYTES)
-        unchanged = isinstance(theirs, dict) and _same_content(theirs, mine)
-        del theirs
-    except (OSError, ValueError):
-        unchanged = False
-    if not unchanged:
-        write_json_atomic(own, mine)
+SYNC_KEYS = ("connections", "groups", "trash", "deleted", "deletedGroups")  # what a merge changes
+
+
+def sync_peers(folder, system):
+    """The other systems' files in the sync folder, read bounded (no lock held: this is the slow part,
+    and a folder on a network share may stall). Returns (incoming, errors)."""
     incoming, errors, budget = [], [], [SYNC_PEERS_MAX_BYTES]
     # Files that are not ours cost a moment each, no memory; the round's deadline bounds the walk.
     # Newest first, so a system not seen for long is the one left out. No order keeps out whoever
@@ -1204,13 +1185,77 @@ def sync_folder(path=CONNECTIONS, now=None, allow_deletions=(), allow_address=()
             break
         except (OSError, ValueError) as e:
             errors.append(f"{name}: {e}")
+    return incoming, errors
+
+
+def sync_settings(raw):
+    """(folder, system) as the sync settings of a connections.json name them; ValueError if the
+    folder is not set or not there."""
+    settings = (raw.get("ui") or {}).get("sync") or {}
+    folder = os.path.expanduser((settings.get("folder") or "").strip())
+    if not folder:
+        raise ValueError("no sync folder set")
+    if not os.path.isdir(folder):
+        raise ValueError(f"the sync folder does not exist: {folder}")
+    return folder, system_name(raw)
+
+
+def sync_own_file(folder, system, raw, when):
+    """This system's file in the folder, refreshed from `raw` (connections.json as read): written only
+    when it changed. Returns what this round has to say about it (a list of error texts). No lock is
+    held: a stalled share must not hold up the store's edits."""
+    data = {k: _clone(raw.get(k)) for k in SYNC_KEYS if raw.get(k) is not None}
+    purge_trash(data, when)
+    mine = portable(data, system, "sync", when)
+    own = os.path.join(folder, system + SYNC_SUFFIX)
+    try:
+        # Under the limit others read it with: anything larger is rewritten, never held whole.
+        theirs = read_json_file(own, follow=False, limit=SYNC_PEER_MAX_BYTES)
+        unchanged = isinstance(theirs, dict) and _same_content(theirs, mine)
+        del theirs
+    except (OSError, ValueError):
+        unchanged = False
+    if not unchanged:
+        write_json_atomic(own, mine)
     if len(json.dumps(mine, indent=2, ensure_ascii=False).encode()) + 1 > SYNC_PEER_MAX_BYTES:  # + "\n"
-        errors.append(f"this system's sync file is larger than {SYNC_PEER_MAX_BYTES >> 20} MiB: "
-                      "other systems do not read it")
-    merged, report = merge(data, incoming, now, allow_deletions, allow_address)
-    purged += purge_trash(merged, now)  # what this round moved to the trash, within STORE_MAX_TRASH
-    report["errors"] = errors + report["errors"]
-    return {"data": merged, "report": report, "purged": purged, "system": system, "folder": folder}
+        return [f"this system's sync file is larger than {SYNC_PEER_MAX_BYTES >> 20} MiB: "
+                "other systems do not read it"]
+    return []
+
+
+def sync_folder(path=CONNECTIONS, now=None, allow_deletions=(), allow_address=()):
+    """One sync round: refreshes this system's file in the folder, merges everyone else's, and
+    writes the merge into connections.json itself. The folder is only touched before the store's lock
+    is taken (the other systems' files, and this system's own, from the file as it is then); inside
+    the lock the file is read again and the merge is made from that, so an edit made meanwhile is kept.
+    Written only when the merge changed something. Returns {"data", "report", "purged", "system",
+    "folder"}; the command prints it without `data`. Nothing is written when the file does not read."""
+    raw = load_raw(path)
+    folder, system = sync_settings(raw)
+    incoming, errors = sync_peers(folder, system)
+    errors += sync_own_file(folder, system, raw, now if now is not None else now_ms())
+    done = {}
+
+    def edit(full, stamp):
+        when = now if now is not None else stamp
+        if sync_settings(full) != (folder, system):
+            raise ValueError("the sync settings changed during the round: tried again at the next one")
+        data = {k: full.get(k) for k in SYNC_KEYS if full.get(k) is not None}
+        before = {k: _clone(v) for k, v in data.items()}
+        purged = purge_trash(data, when)
+        merged, report = merge(data, incoming, when, allow_deletions, allow_address)
+        purged += purge_trash(merged, when)  # what this round moved to the trash, within STORE_MAX_TRASH
+        report["errors"] = errors + report["errors"]
+        changed = False
+        for k in SYNC_KEYS:
+            if k in merged:
+                changed = changed or before.get(k) != merged[k]
+                full[k] = merged[k]
+        done.update(data=merged, report=report, purged=purged)
+        return None, changed  # an idle round writes nothing: no fsync, no watch event, no reload
+
+    store_transaction(path, edit)
+    return dict(done, system=system, folder=folder)
 
 
 def answer_json(result):
@@ -1309,6 +1354,32 @@ def read_log(sid):
     return {"text": raw.decode("utf-8", "replace"), "cut": cut}
 
 
+def store_private(path):
+    """Only the user reads connections.json (user names, hosts, domains), whoever made it and with
+    whatever umask: the file, when it is an ordinary file of this user's with more than 0600, is made
+    0600, and its folder 0700. Never through a link (a dotfile manager's target keeps its own mode).
+    Done on every read of the store, as the window used to do at its start."""
+    folder = os.path.dirname(path) or "."
+    try:
+        st = os.lstat(folder)
+        if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and st.st_mode & 0o077:
+            os.chmod(folder, 0o700)
+    except OSError:
+        pass
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return  # not there, a link, or not ours to open
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and st.st_mode & 0o077:
+            os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def read_store(what, path=CONNECTIONS, last_path=LAST_CONNECTED):
     """`omaremote-session read <what>`: one of OMARemote's files, bounded, for the window and the bar
     plugin (which never read them whole themselves: a FileView reads a 300 MB file as it is).
@@ -1318,7 +1389,7 @@ def read_store(what, path=CONNECTIONS, last_path=LAST_CONNECTED):
                     favourite connections, the first FAVOURITES_MAX in the file's order
       last-connected  {id: ms}: when each was last up (at most LAST_CONNECTED_KEPT; not a symlink)
       resolved      what `connections` answers, and the connections, the trash and the quick ones as
-                    the window shows them (store_resolved: Store.qml's resolve, last-connected merged)
+                    the window shows them (store_resolved: defaults, group, credential set, last-connected merged)
     Raises OSError (unreadable) or ValueError (read, but refused: not JSON, too large or too many)."""
     if what == "resolved":
         answer = read_store("connections", path, last_path)
@@ -1336,6 +1407,7 @@ def read_store(what, path=CONNECTIONS, last_path=LAST_CONNECTED):
             return {}
         stamps = [(k, v) for k, v in data.items() if isinstance(v, _NUMBER) and not isinstance(v, bool)]
         return dict(sorted(stamps, key=lambda kv: kv[1], reverse=True)[:LAST_CONNECTED_KEPT])
+    store_private(path)
     exists = os.path.lexists(path)
     try:
         raw = read_bounded(path)
@@ -1482,16 +1554,26 @@ def watch_folder(folder, out=sys.stdout, wait=30.0, stop=None):
 
 
 def import_file(file_path, path=CONNECTIONS, now=None):
-    """A manual import: adds and updates, never removes. Returns {"data", "report"}."""
+    """A manual import: adds and updates, never removes; the merge is written into connections.json
+    here, under the store's lock. Returns {"data", "report"} (the command prints only the report)."""
     incoming = read_json_file(os.path.expanduser(file_path), limit=SYNC_PEER_MAX_BYTES)
     if isinstance(incoming, dict):
         incoming["deleted"] = {}
         incoming["deletedGroups"] = {}
-    raw = load_raw(path)
-    data = {k: raw.get(k) for k in ("connections", "groups", "trash", "deleted", "deletedGroups") if raw.get(k) is not None}
-    # A file the user picked by hand: its addresses are what they asked for.
-    merged, report = merge(data, [incoming], now, allow_address="*")
-    return {"data": merged, "report": report}
+    done = {}
+
+    def edit(full, stamp):
+        data = {k: full.get(k) for k in SYNC_KEYS if full.get(k) is not None}
+        # A file the user picked by hand: its addresses are what they asked for.
+        merged, report = merge(data, [incoming], now if now is not None else stamp, allow_address="*")
+        for k in SYNC_KEYS:
+            if k in merged:
+                full[k] = merged[k]
+        done.update(data=merged, report=report)
+        return None, True
+
+    store_transaction(path, edit)
+    return done
 
 
 def pick(mode, title="", current="", name=""):
@@ -1562,17 +1644,17 @@ def export_file(file_path, path=CONNECTIONS, now=None):
 #
 # Every edit of connections.json, as `omaremote-session store <op>`: the arguments are one JSON
 # object on stdin (names, hosts and user names never go on a command line), the answer one line,
-# {"ok": true, ...} or {"ok": false, "error": "…"}. These mirror the functions of ui/Store.qml one
-# for one (tests/test_store_ops.py runs both and compares the files they write), including where
-# that file is odd: a difference is a bug on one side, a quirk is kept on both and listed in the
-# test. What is not Store.qml's: the edits hold a lock (two writers lose nothing), keep every
-# key they do not know (also top-level ones), refuse a file that does not read, and write the file
-# atomically.
+# {"ok": true, ...} or {"ok": false, "error": "…"}. They began as the functions of the window's
+# JavaScript store (gone since the window switched over: this is the only implementation), which is
+# why a few helpers read like JavaScript (`js_*`: what that language does with a value, where a
+# connections.json written by the old window can hold it). The edits hold a lock (two writers lose
+# nothing), keep every key they do not know (also top-level ones), refuse a file that does not read,
+# and write the file atomically.
 #
-# Layout: the helpers that read like JavaScript (`js_*`), `store_resolve` (Store.resolve) and
-# `store_resolved` (`read resolved`), the ops (`store_*`, each a function of the file's data, the
-# arguments and the time, returning (answer, whether to write)), `STORE_OPS`, and `store_op`, which
-# locks, reads, applies, checks and writes.
+# Layout: the helpers (`js_*`), `store_resolve` and `store_resolved` (`read resolved`), the ops
+# (`store_*`, each a function of the file's data, the arguments and the time, returning (answer,
+# whether to write)), `STORE_OPS`, and `store_transaction` (lock, read, apply, check, write: also
+# what sync and import write through) with `store_op` on top of it.
 
 STORE_OP_MAX_BYTES = 1 << 20     # what one op reads on stdin: the largest is a list of 2000 ids
 STORE_LOCK_WAIT = 10.0           # seconds an op waits for another one's lock
@@ -1582,11 +1664,11 @@ STORE_UI_BYTES = 64 << 10        # one `ui` value, as JSON
 STORE_UI_DEPTH = 8               # and its nesting (the file nests it two levels deeper still)
 STORE_ERROR_CHARS = 300          # an error answer is cut here: what an argument echoes never fills the answer
 STORE_TMP_STALE = 60             # seconds after which a .connections.json.*.tmp left by a killed write is swept
-STORE_QUICK_KEPT = 10            # quick connections kept (Store.quickKept)
+STORE_QUICK_KEPT = 10            # quick connections kept (the window shows these)
 STORE_VERSION = 3                # "version" in connections.json
 STORE_TOP_KEYS = ("ui", "credentials", "groups", "connections", "trash", "deleted", "deletedGroups", "quick")
 STORE_RESOLVED_ONLY = ("credentialSource", "secretKind", "secretId")
-# What a resolved connection starts from (Store.defaults): DEFAULTS, and how it signs in.
+# What a resolved connection starts from: DEFAULTS, and how it signs in.
 STORE_VIEW_DEFAULTS = dict(DEFAULTS, credential="custom")
 _MISSING = object()
 
@@ -1611,15 +1693,15 @@ def _base36(n):
 
 
 def store_new_id(prefix, now, taken=()):
-    """Store.newId: the prefix, the time in ms and a random number, both in base 36. One already
-    taken is made again (Store.qml has no such check)."""
+    """A new id: the prefix, the time in ms and a random number, both in base 36. One already
+    taken is made again."""
     while True:
         made = prefix + _base36(int(now)) + _base36(store_random())
         if made not in taken:
             return made
 
 
-# -- what JavaScript does with a value, for the places Store.qml leans on it
+# -- what JavaScript does with a value, for the values the old window wrote and the editor sends
 
 def js_truthy(v):
     if isinstance(v, (dict, list)):
@@ -1684,7 +1766,7 @@ def js_parse_int(v):
 
 
 def js_host_port(c):
-    """Store.hostPort: "host:port" as notThisComputer keeps it."""
+    """The "host:port" notThisComputer keeps (ui/Store.qml hostPort says the same)."""
     host = re.sub(r"^\[|\]$", "", js_str(c.get("host") or "").strip()).lower()
     return "%s:%d" % (host, js_parse_int(c.get("port")) or 22)
 
@@ -1698,7 +1780,7 @@ def _same_id(c, cid):
 
 
 def store_group(data, name):
-    """Store.group: {credential, settings} of a group (empty for one that is not there)."""
+    """{credential, settings} of a group (empty for one that is not there)."""
     g = data["groups"].get(name or "")
     g = g if isinstance(g, dict) else {}
     settings = g.get("settings")
@@ -1707,7 +1789,7 @@ def store_group(data, name):
 
 
 def store_resolve(c, data, last_seen):
-    """Store.resolve: a connection as the window shows and uses it. Not `resolve`: that one feeds
+    """A connection as the window shows and uses it. Not `resolve`: that one feeds
     the session programs (its secretId and port differ in small ways); the window's display and
     the editor's inheritance rest on this."""
     g = store_group(data, c.get("group"))
@@ -1757,7 +1839,7 @@ def store_filled(data):
 
 def store_resolved(data, last_seen):
     """`read resolved`, the rest of its answer: Store.connections, trashedConnections and
-    quickConnections (the entries Store.parse keeps: those with an id)."""
+    quickConnections (the entries with an id), and a blank connection per group."""
     data = store_filled(dict(data))
     with_id = lambda c: isinstance(c, dict) and js_truthy(c.get("id"))
     view = dict(data, credentials=[c for c in data["credentials"] if with_id(c)])
@@ -1792,11 +1874,21 @@ def store_resolved(data, last_seen):
                 r["lastConnected"] = 0
             quick.append(r)
     conns = [r for r in (resolve(c) for c in data["connections"] if with_id(c)) if r is not None]
-    return {"connections": conns, "trash": trash, "quick": quick}
+    # A new connection per group ("" for none), as the editor starts it: the defaults, the group's
+    # settings, and its credential set when it has one (Store.blankIn).
+    names = {""} | {g for g in data["groups"] if isinstance(g, str)} \
+        | {c["group"] for c in data["connections"] if isinstance(c, dict) and isinstance(c.get("group"), str)}
+    blank = {}
+    for name in sorted(names)[:STORE_MAX_GROUPS + 1]:
+        r = resolve({"id": "", "group": name,
+                     "credential": "inherit" if store_group(view, name)["credential"] else "custom"})
+        if r is not None:
+            blank[name] = r
+    return {"connections": conns, "trash": trash, "quick": quick, "blank": blank}
 
 
 def store_normalize(c, data):
-    """Store.normalize: a full connection as the editor holds it, down to what differs from what it
+    """A full connection as the editor holds it, down to what differs from what it
     inherits."""
     base = store_resolve({"group": c.get("group"), "credential": "custom"}, data, {})
     out = {}
@@ -1813,7 +1905,7 @@ def store_normalize(c, data):
 
 
 def store_credential_after_move(c, name, data):
-    """Store.credentialAfterMove: the credentials a connection uses after moving into a group."""
+    """The credentials a connection uses after moving into a group (the editor previews it with ui/Store.qml credentialAfterMove)."""
     mode = c.get("credential") if js_truthy(c.get("credential")) else "custom"
     if c.get("protocol") in ("ssh", "gliff"):
         return mode
@@ -1941,11 +2033,11 @@ def _clone(v):
     return copy.deepcopy(v)
 
 
-# -- the ops (Store.qml's function of that name; its answer is what it returned)
+# -- the ops
 
 def store_upsert(data, args, now):
     """upsert {connection}: a full connection as the editor holds it; keeps what the stored one had
-    that no editor sets (keys this build does not know, which Store.upsert would lose). {id}."""
+    that no editor sets (keys this build does not know). {id}."""
     _arg_names(args, ("connection",), ("connection",))
     c = _check_connection(args["connection"])
     copy_ = store_normalize(c, data)
@@ -1967,14 +2059,20 @@ def store_upsert(data, args, now):
 
 
 def store_duplicate(data, args, now):
-    """duplicate {id}: a copy named "<name> (copy)", without the original's saved passwords. {id}."""
+    """duplicate {id}: a copy named "<name> (copy)" ("<host> (copy)" for one without a name), without the
+    original's saved passwords and without its aliases (other names for the original's id: the copy is
+    not that connection). {id}."""
     _arg_names(args, ("id",), ("id",))
     c = _stored_get(data, _arg_id(args))
     if c is None:
         raise StoreRefused("no such connection")
     dup = _clone(c)
     dup["id"] = store_new_id("c-", now, _taken_ids(data))
-    dup["name"] = (c.get("name") or c.get("host") or "") + " (copy)"
+    dup.pop("aliases", None)
+    base = c.get("name") if isinstance(c.get("name"), str) and c.get("name") else None
+    if base is None:
+        base = c.get("host") if isinstance(c.get("host"), str) and c.get("host") else "Connection"
+    dup["name"] = base + " (copy)"
     dup["lastConnected"] = 0
     dup["modified"] = now
     if (dup.get("credential") if js_truthy(dup.get("credential")) else "custom") == "custom":
@@ -2040,9 +2138,11 @@ def store_purge(data, args, now):
     """purge {id}: out of the trash for good (the deletion itself still travels)."""
     _arg_names(args, ("id",), ("id",))
     cid = _arg_id(args)
-    data["trash"] = [e for e in data["trash"]
-                     if not (isinstance(e, dict) and isinstance(e.get("connection"), dict) and e["connection"].get("id") == cid)]
-    return {}, True
+    kept = [e for e in data["trash"]
+            if not (isinstance(e, dict) and isinstance(e.get("connection"), dict) and e["connection"].get("id") == cid)]
+    changed = len(kept) != len(data["trash"])
+    data["trash"] = kept
+    return {}, changed
 
 
 def store_purge_old(data, args, now):
@@ -2064,16 +2164,19 @@ def store_touch(data, args, now):
     stays there, deleted again now."""
     _arg_names(args, ("ids",), ("ids",))
     ids = _arg_ids(args)
+    found = False
     for c in data["connections"]:
         if isinstance(c, dict) and c.get("id") in ids:
             c["modified"] = now
+            found = True
     gone = _clone(data["deleted"])
     for t in data["trash"]:
         if isinstance(t, dict) and isinstance(t.get("connection"), dict) and t["connection"].get("id") in ids:
             t["deleted"] = now
             gone[t["connection"]["id"]] = now
+            found = True
     data["deleted"] = gone
-    return {}, True
+    return {}, found  # none of them here: nothing is written
 
 
 def store_touch_groups(data, args, now):
@@ -2086,34 +2189,42 @@ def store_touch_groups(data, args, now):
         _arg_group({"n": n}, "n", empty=True)
     if not names:
         return {}, False
+    found = False
     for n in names:
         if isinstance(data["groups"].get(n), dict):
             data["groups"][n]["modified"] = now
-    return {}, True
+            found = True
+    return {}, found
 
 
 def store_toggle_favourite(data, args, now):
     """toggle-favourite {id}"""
     _arg_names(args, ("id",), ("id",))
     cid = _arg_id(args)
+    found = False
     for c in data["connections"]:
         if _same_id(c, cid):
             c["favourite"] = not js_truthy(c.get("favourite"))
             c["modified"] = now
-    return {}, True
+            found = True
+    return {}, found  # an id that is not there changes nothing: nothing is written
 
 
 def store_set_not_this_computer(data, args, now):
     """set-not-this-computer {id, on}: this system's only, so no new `modified`."""
     _arg_names(args, ("id", "on"), ("id", "on"))
     cid, on = _arg_id(args), _arg_bool(args, "on")
+    changed = False
     for c in data["connections"]:
         if _same_id(c, cid):
             if on:
-                c["notThisComputer"] = js_host_port(store_resolve(c, data, {}))
+                value = js_host_port(store_resolve(c, data, {}))
+                changed = changed or c.get("notThisComputer") != value
+                c["notThisComputer"] = value
             else:
+                changed = changed or "notThisComputer" in c
                 c.pop("notThisComputer", None)
-    return {}, True
+    return {}, changed  # already so (or no such connection): nothing is written
 
 
 def store_upsert_credential(data, args, now):
@@ -2166,8 +2277,7 @@ def store_remove_credential(data, args, now):
 
 def store_set_group(data, args, now):
     """set-group {name, credential?, settings?, applyToMembers?}: a group's credential set and
-    settings (only the keys it sets; Store.setGroup also loses the group's other keys, this keeps
-    them); applyToMembers: its connections follow it."""
+    settings (only the keys it sets; the group's other keys stay); applyToMembers: its connections follow it."""
     _arg_names(args, ("name", "credential", "settings", "applyToMembers"), ("name",))
     name = _arg_group(args, empty=False)
     cred_id = _arg_id(args, "credential", empty=True) if args.get("credential") is not None else ""
@@ -2230,13 +2340,28 @@ def store_create_group(data, args, now):
     return {}, True
 
 
+def _group_names(data):
+    """The groups there are: those with settings, and those a connection names (Store.groups)."""
+    names = {g for g in data["groups"] if isinstance(g, str) and g}
+    names |= {c["group"] for c in data["connections"]
+              if isinstance(c, dict) and isinstance(c.get("group"), str) and c["group"]}
+    return names
+
+
 def store_rename_group(data, args, now):
     """rename-group {from, to}: settings and connections go with it; elsewhere it arrives as the old
-    group deleted and the new one made."""
+    group deleted and the new one made. Refused: a group that is not there, and a name another group
+    has already (whatever its case, as the group editor holds it)."""
     _arg_names(args, ("from", "to"), ("from", "to"))
     old, new = _arg_group(args, "from"), _arg_group(args, "to")
     if old == new:
         return {}, False
+    names = _group_names(data)
+    if old not in names:
+        raise StoreRefused("no such group")
+    want = new.strip().lower()
+    if any(g != old and g.strip().lower() == want for g in names):
+        raise StoreRefused("there is a group of that name already")
     g = data["groups"].pop(old, None)
     g = g if isinstance(g, dict) else {"credential": "", "settings": {}}
     g["modified"] = now
@@ -2268,7 +2393,7 @@ def store_delete_group(data, args, now):
 def _quick_same(c, spec):
     return (isinstance(c, dict) and isinstance(c.get("host"), str)
             and c.get("protocol") == spec["protocol"] and c["host"].lower() == spec["host"].lower()
-            and c.get("port") == spec["port"] and (c.get("username") or "") == (spec.get("username") or ""))
+            and js_number(c.get("port")) == spec["port"] and (c.get("username") or "") == (spec.get("username") or ""))
 
 
 def store_quick_connect(data, args, now):
@@ -2328,8 +2453,10 @@ def store_forget_quick(data, args, now):
     """forget-quick {id}"""
     _arg_names(args, ("id",), ("id",))
     qid = _arg_id(args)
-    data["quick"] = [c for c in data["quick"] if not _same_id(c, qid)]
-    return {}, True
+    kept = [c for c in data["quick"] if not _same_id(c, qid)]
+    changed = len(kept) != len(data["quick"])
+    data["quick"] = kept
+    return {}, changed
 
 
 def store_set_ui(data, args, now):
@@ -2352,8 +2479,9 @@ def store_set_ui(data, args, now):
         raise StoreRefused("value is not text") from None
     if size > STORE_UI_BYTES:
         raise StoreRefused(f"value is larger than {STORE_UI_BYTES >> 10} KiB")
+    changed = key not in data["ui"] or json.dumps(data["ui"][key], sort_keys=True) != json.dumps(value, sort_keys=True)
     data["ui"][key] = value
-    return {}, True
+    return {}, changed  # the same value again: nothing is written
 
 
 STORE_OPS = {
@@ -2410,7 +2538,7 @@ def store_locked(path, wait=None):
 
 
 def store_text(data):
-    """connections.json as the window writes it (Store.write), and every key it does not know after."""
+    """connections.json as it is written (fixed top-level keys first), and every key it does not know after."""
     out = {"version": STORE_VERSION}
     for key in STORE_TOP_KEYS:
         out[key] = data.get(key)
@@ -2497,37 +2625,46 @@ def _short(text):
     return text if len(text) <= STORE_ERROR_CHARS else text[:STORE_ERROR_CHARS] + "…"
 
 
+def store_transaction(path, edit):
+    """One change of connections.json, under the lock: read it (refused if it does not read: nothing
+    is written over what the window refuses), let edit(data, now) change `data` and return
+    (answer, whether to write), check the counts, write it. Every writer of the file (the ops, sync,
+    import) goes through here. Returns the answer; StoreRefused or the edit's own ValueError for a
+    refusal (nothing is written)."""
+    with store_locked(path):
+        store_sweep(path)
+        if os.path.islink(path) and not os.path.exists(path):
+            # A link to nothing (a dotfile manager's, its target not there): the file is not
+            # absent, it is not mounted; writing would make a file where the user keeps none.
+            raise StoreRefused("connections.json is a link to a file that is not there, left as it is")
+        try:
+            data = store_filled(read_store("connections", path)["data"])
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+            raise StoreRefused(f"connections.json not read, left as it is: {e}") from None
+        if "version" in data:
+            version = data["version"]
+            if not isinstance(version, int) or isinstance(version, bool):
+                raise StoreRefused("connections.json has a version that is not a whole number, left as it is")
+            if version > STORE_VERSION:
+                raise StoreRefused("connections.json was written by a newer OMARemote, left as it is")
+        answer, write = edit(data, now_ms())
+        over = store_counts(data)
+        if over:
+            raise StoreRefused("OMARemote holds " + ", ".join(o.replace("more than ", "at most ") for o in over))
+        if write:
+            store_write(path, store_text(data))
+        return answer
+
+
 def store_op(op, args, path=None):
-    """One edit of connections.json, under the lock: read it (refused if it does not read: nothing
-    is written over what the window refuses), apply the op, check the counts, write it. Returns the
-    answer, {"ok": true, …} or {"ok": false, "error"}."""
+    """One edit of connections.json (store_transaction with one of STORE_OPS). Returns the
+    answer, {"ok": true, ...} or {"ok": false, "error"}."""
     path = path or CONNECTIONS
     try:
         fn = STORE_OPS.get(op) if isinstance(op, str) else None
         if fn is None:
             raise StoreRefused(f"not a store op: {op}")
-        with store_locked(path):
-            store_sweep(path)
-            if os.path.islink(path) and not os.path.exists(path):
-                # A link to nothing (a dotfile manager's, its target not there): the file is not
-                # absent, it is not mounted; writing would make a file where the user keeps none.
-                raise StoreRefused("connections.json is a link to a file that is not there, left as it is")
-            try:
-                data = store_filled(read_store("connections", path)["data"])
-            except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
-                raise StoreRefused(f"connections.json not read, left as it is: {e}") from None
-            if "version" in data:
-                version = data["version"]
-                if not isinstance(version, int) or isinstance(version, bool):
-                    raise StoreRefused("connections.json has a version that is not a whole number, left as it is")
-                if version > STORE_VERSION:
-                    raise StoreRefused("connections.json was written by a newer OMARemote, left as it is")
-            answer, write = fn(data, args, now_ms())
-            over = store_counts(data)
-            if over:
-                raise StoreRefused("OMARemote holds " + ", ".join(o.replace("more than ", "at most ") for o in over))
-            if write:
-                store_write(path, store_text(data))
+        answer = store_transaction(path, lambda data, now: fn(data, args, now))
         return dict({"ok": True}, **answer)
     except StoreRefused as e:
         return {"ok": False, "error": _short(str(e))}
@@ -4622,7 +4759,7 @@ def resolved_addresses(names, budget=RESOLVE_BUDGET):
 
 
 def host_port(conn):
-    """"host:port" as notThisComputer keeps it (Store.hostPort says the same)."""
+    """"host:port" as notThisComputer keeps it (ui/Store.qml hostPort says the same)."""
     try:
         port = int(conn.get("port") or 22)
     except (TypeError, ValueError):
@@ -5314,31 +5451,42 @@ def scan_foreign(sources, path=CONNECTIONS, ssh_dir=SSH_DIR):
 
 def import_foreign(sources, picked=None, path=CONNECTIONS, ssh_dir=SSH_DIR, now=None):
     """Adds the scanned connections whose ref is in picked (None: every new one), checked again
-    against what is here now. Returns {"data", "report"} like import_file."""
-    now = now if now is not None else now_ms()
-    scan = scan_foreign(sources, path, ssh_dir)
-    raw = load_raw(path)
-    data = {k: raw.get(k) for k in ("connections", "groups", "trash", "deleted", "deletedGroups") if raw.get(k) is not None}
-    conns = data.setdefault("connections", [])
-    report = {"added": [], "updated": [], "restored": [], "trashed": [], "pendingDeletions": [],
-              "pendingAddress": [], "errors": scan["errors"]}
-    wanted = set(picked) if picked is not None else None
-    for e in scan["entries"]:
-        ok = e["status"] == "new" or (e["status"] == "trashed" and wanted is not None)
-        if not ok or (wanted is not None and e["ref"] not in wanted):
-            continue
-        # Never a group's credential set, even in a group that has one: a file from elsewhere could
-        # name your group and its own host, and the set's password would go there. It asks instead.
-        new = dict(e["_conn"], id="c-" + uuid.uuid4().hex[:12], modified=now, credential="custom")
-        names = set(data.get("groups") or {}) | {c.get("group") for c in conns if c.get("group")}
-        if len(conns) >= STORE_MAX_CONNECTIONS or (new.get("group") and new["group"] not in names
-                                                   and len(names) >= STORE_MAX_GROUPS):
-            report["errors"].append(f"not everything imported: OMARemote holds no more than "
-                                    f"{STORE_MAX_CONNECTIONS} connections in {STORE_MAX_GROUPS} groups")
-            break
-        conns.append(new)
-        report["added"].append(new["name"])
-    return {"data": data, "report": report}
+    against what is here now, and writes them into connections.json (under the store's lock, the
+    scan inside it: what is new is judged against the file being changed). Returns {"data",
+    "report"} like import_file."""
+    done = {}
+
+    def edit(full, stamp):
+        when = now if now is not None else stamp
+        scan = scan_foreign(sources, path, ssh_dir)
+        data = {k: full.get(k) for k in SYNC_KEYS if full.get(k) is not None}
+        conns = data.setdefault("connections", [])
+        report = {"added": [], "updated": [], "restored": [], "trashed": [], "pendingDeletions": [],
+                  "pendingAddress": [], "errors": scan["errors"]}
+        wanted = set(picked) if picked is not None else None
+        for e in scan["entries"]:
+            ok = e["status"] == "new" or (e["status"] == "trashed" and wanted is not None)
+            if not ok or (wanted is not None and e["ref"] not in wanted):
+                continue
+            # Never a group's credential set, even in a group that has one: a file from elsewhere could
+            # name your group and its own host, and the set's password would go there. It asks instead.
+            new = dict(e["_conn"], id="c-" + uuid.uuid4().hex[:12], modified=when, credential="custom")
+            names = set(data.get("groups") or {}) | {c.get("group") for c in conns if c.get("group")}
+            if len(conns) >= STORE_MAX_CONNECTIONS or (new.get("group") and new["group"] not in names
+                                                       and len(names) >= STORE_MAX_GROUPS):
+                report["errors"].append(f"not everything imported: OMARemote holds no more than "
+                                        f"{STORE_MAX_CONNECTIONS} connections in {STORE_MAX_GROUPS} groups")
+                break
+            conns.append(new)
+            report["added"].append(new["name"])
+        for k in SYNC_KEYS:
+            if k in data:
+                full[k] = data[k]
+        done.update(data=data, report=report)
+        return None, bool(report["added"])
+
+    store_transaction(path, edit)
+    return done
 
 
 # ---------------------------------------------------------------- kerberos
@@ -6156,7 +6304,9 @@ def main(argv):
     if cmd == "import" and rest:
         limit_memory()
         try:
-            print(answer_json(import_file(rest[0])))
+            result = import_file(rest[0])
+            result.pop("data")  # written to connections.json already: the window reloads it
+            print(answer_json(result))
         except (OSError, ValueError) as e:
             print(json.dumps({"error": str(e)}))
             return 1
@@ -6183,7 +6333,9 @@ def main(argv):
                 print(answer_json(scan))
             else:
                 picked = os.environ.get("OMAREMOTE_IMPORT_PICK")
-                print(answer_json(import_foreign(sources, json.loads(picked) if picked else None)))
+                result = import_foreign(sources, json.loads(picked) if picked else None)
+                result.pop("data")  # written to connections.json already: the window reloads it
+                print(answer_json(result))
         except (OSError, ValueError) as e:
             print(json.dumps({"error": str(e)}))
             return 1
@@ -6203,7 +6355,9 @@ def main(argv):
             pass
         limit_memory()
         try:
-            print(answer_json(sync_folder(allow_deletions=allow, allow_address=address)))
+            result = sync_folder(allow_deletions=allow, allow_address=address)
+            result.pop("data")  # written to connections.json already: the window reloads it
+            print(answer_json(result))
         except (OSError, ValueError) as e:
             print(json.dumps({"error": str(e)}))
             return 1
