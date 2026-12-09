@@ -48,6 +48,8 @@ QQC2.Control {
         return who
     }
 
+    LogDialog { id: logDialog }
+
     Kirigami.Theme.colorSet: Kirigami.Theme.Window
     Kirigami.Theme.inherit: false
     padding: 0
@@ -236,8 +238,16 @@ QQC2.Control {
                                 QQC2.Button {
                                     visible: card.live
                                     icon.name: "network-disconnect"
+                                    icon.color: Kirigami.Theme.negativeTextColor
+                                    palette.buttonText: Kirigami.Theme.negativeTextColor
                                     text: qsTr("Disconnect")
                                     onClicked: Sessions.stop(card.modelData.id)
+                                }
+                                QQC2.Button {
+                                    visible: !!card.modelData.log
+                                    icon.name: "text-x-log"
+                                    text: qsTr("Log")
+                                    onClicked: logDialog.show(card.modelData)
                                 }
                                 QQC2.Button {
                                     visible: !card.live

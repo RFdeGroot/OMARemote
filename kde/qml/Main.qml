@@ -4,6 +4,7 @@ import QtQuick
 import QtQuick.Controls as QQC2
 import QtQuick.Layouts
 import QtQuick.Window
+import QtCore
 import org.kde.kirigami as Kirigami
 import OMARemote
 import DeskHatch
@@ -14,6 +15,19 @@ QQC2.ApplicationWindow {
     height: 800
     visible: true
     title: shown ? shown.name + " — DeskHatch" : "DeskHatch"
+
+    // This computer's own layout (window and pane sizes): kept per computer, never in connections.json.
+    Settings {
+        id: layout
+        category: "Window"
+        property alias width: root.width
+        property alias height: root.height
+    }
+    Settings {
+        id: splitSettings
+        category: "ConnectionsSplit"
+        property var state: null
+    }
 
     // Session ids shown in tabs, in tab order.
     property var openTabs: []
@@ -185,6 +199,7 @@ QQC2.ApplicationWindow {
 
     // ---------------------------------------------------------------- close
     onClosing: close => {
+        split.save()
         if (Sessions.activeCount > 0) {
             close.accepted = false
             quitDialog.open()
@@ -360,6 +375,24 @@ QQC2.ApplicationWindow {
             font: Kirigami.Theme.smallFont
             opacity: 0.7
         }
+        RowLayout {
+            visible: Sessions.activeCount > 0
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.left: footerLabel.right
+            anchors.leftMargin: Kirigami.Units.largeSpacing
+            spacing: Kirigami.Units.smallSpacing
+            Rectangle {
+                implicitWidth: Kirigami.Units.smallSpacing * 2
+                implicitHeight: implicitWidth
+                radius: width / 2
+                color: Kirigami.Theme.positiveTextColor
+            }
+            QQC2.Label {
+                text: qsTr("%1 active").arg(Sessions.activeCount)
+                font: Kirigami.Theme.smallFont
+                color: Kirigami.Theme.positiveTextColor
+            }
+        }
     }
 
     ColumnLayout {
@@ -398,6 +431,18 @@ QQC2.ApplicationWindow {
                     text: session ? session.name : ""
                     icon.name: root.protocolIcon(session ? session.protocol : "")
                     rightPadding: close.width + Kirigami.Units.smallSpacing
+                    // A green dot while the session is up, amber while it connects.
+                    Rectangle {
+                        visible: !!tab.session && Sessions.isActive(tab.session)
+                        x: Kirigami.Units.smallSpacing
+                        y: Kirigami.Units.smallSpacing
+                        implicitWidth: Kirigami.Units.smallSpacing * 2
+                        implicitHeight: implicitWidth
+                        width: implicitWidth
+                        height: implicitHeight
+                        radius: width / 2
+                        color: tab.session && tab.session.state === "connected" ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.neutralTextColor
+                    }
                     QQC2.ToolButton {
                         id: close
                         anchors.right: parent.right
@@ -424,6 +469,11 @@ QQC2.ApplicationWindow {
 
             // ---------------------------------------------------------- the connections tab
             QQC2.SplitView {
+                id: split
+                function save() { splitSettings.state = saveState() }
+                // A handle was let go: remember the sizes.
+                onResizingChanged: if (!resizing) save()
+                Component.onCompleted: if (splitSettings.state) restoreState(splitSettings.state)
                 PlacesSidebar {
                     QQC2.SplitView.preferredWidth: Kirigami.Units.gridUnit * 12
                     QQC2.SplitView.minimumWidth: Kirigami.Units.gridUnit * 8
@@ -432,7 +482,7 @@ QQC2.ApplicationWindow {
                 }
                 ConnectionList {
                     id: list
-                    QQC2.SplitView.preferredWidth: Kirigami.Units.gridUnit * 20
+                    QQC2.SplitView.fillWidth: true
                     QQC2.SplitView.minimumWidth: Kirigami.Units.gridUnit * 12
                     filter: root.filter
                     query: root.query
@@ -446,7 +496,7 @@ QQC2.ApplicationWindow {
                     onPurgeRequested: id => root.askPurge(id)
                 }
                 Detail {
-                    QQC2.SplitView.fillWidth: true
+                    QQC2.SplitView.preferredWidth: Kirigami.Units.gridUnit * 24
                     QQC2.SplitView.minimumWidth: Kirigami.Units.gridUnit * 14
                     connection: root.current
                     onConnectRequested: root.connectTo(root.selectedId)

@@ -27,6 +27,7 @@ qt_add_qml_module(deskhatch
     qml/PinnedList.qml
     qml/SessionTab.qml
     qml/PromptCard.qml
+    qml/LogDialog.qml
     qml/Editor.qml
     ${SHARED_JS}
 )

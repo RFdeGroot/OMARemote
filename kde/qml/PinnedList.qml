@@ -62,9 +62,25 @@ QQC2.Control {
                 ColumnLayout {
                     id: section
                     required property var modelData
+                    required property int index
                     Layout.fillWidth: true
                     spacing: 0
-                    Kirigami.ListSectionHeader { Layout.fillWidth: true; text: section.modelData.title }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 0
+                        Kirigami.ListSectionHeader { Layout.fillWidth: true; text: section.modelData.title }
+                        // The unpin button sits on the first heading, as in Omarchy.
+                        QQC2.ToolButton {
+                            visible: section.index === 0
+                            icon.name: "window-unpin"
+                            display: QQC2.AbstractButton.IconOnly
+                            text: qsTr("Unpin")
+                            flat: true
+                            QQC2.ToolTip.text: qsTr("Unpin the list (Ctrl+Shift+P)")
+                            QQC2.ToolTip.visible: hovered
+                            onClicked: Store.setUi("pinned", false)
+                        }
+                    }
                     Repeater {
                         model: section.modelData.connections
                         QQC2.ItemDelegate {
@@ -84,6 +100,11 @@ QQC2.Control {
                                     Layout.preferredHeight: Kirigami.Units.iconSizes.small
                                 }
                                 QQC2.Label { text: row.text; elide: Text.ElideRight; Layout.fillWidth: true }
+                                QQC2.Label {
+                                    text: String(row.modelData.protocol || "rdp").toUpperCase()
+                                    font: Kirigami.Theme.smallFont
+                                    opacity: 0.7
+                                }
                                 Rectangle {
                                     visible: row.running
                                     implicitWidth: Kirigami.Units.smallSpacing * 2

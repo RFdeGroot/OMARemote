@@ -114,7 +114,7 @@ FocusScope {
                 visible: root.isAuth
                 QQC2.TextField {
                     id: userField
-                    Kirigami.FormData.label: qsTr("User name:")
+                    Kirigami.FormData.label: qsTr("User name")
                     visible: root.needsUser
                     maximumLength: Limits.user
                     text: root.prompt.user || ""
@@ -122,7 +122,7 @@ FocusScope {
                 }
                 QQC2.TextField {
                     id: domainField
-                    Kirigami.FormData.label: qsTr("Domain:")
+                    Kirigami.FormData.label: qsTr("Domain")
                     visible: root.needsDomain
                     maximumLength: Limits.domain
                     text: root.prompt.domain || ""
@@ -130,7 +130,7 @@ FocusScope {
                 }
                 Kirigami.PasswordField {
                     id: passwordField
-                    Kirigami.FormData.label: qsTr("Password:")
+                    Kirigami.FormData.label: qsTr("Password")
                     maximumLength: Limits.password
                     onAccepted: root.submit()
                 }
@@ -148,7 +148,7 @@ FocusScope {
                 }
                 QQC2.Button {
                     highlighted: true
-                    text: root.isTrust ? qsTr("Trust") : qsTr("Sign In")
+                    text: root.isTrust ? qsTr("Trust") : qsTr("Sign in")
                     icon.name: root.isTrust ? "dialog-ok" : "network-connect"
                     onClicked: root.isTrust ? root.certificate(1) : root.submit()
                 }
