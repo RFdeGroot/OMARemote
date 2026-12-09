@@ -1,12 +1,12 @@
-# DeskHatch spike: the shared core (omaremote-session + the native session programs + the RdpView
-# QML plugin) in org.kde.Platform, with a minimal test window (spike/) that draws one session.
+# DeskHatch: the shared core (omaremote-session + the native session programs + the RdpView QML
+# plugin) in org.kde.Platform, with the KDE front end (kde/).
 # Build: flatpak-builder --user --install --force-clean build-dir deskhatch/io.github.rfdegroot.DeskHatch.yml
-# Run:   flatpak run io.github.rfdegroot.DeskHatch <connection name or id>
+# Run:   flatpak run io.github.rfdegroot.DeskHatch
 app-id: io.github.rfdegroot.DeskHatch
 runtime: org.kde.Platform
 runtime-version: '6.11'
 sdk: org.kde.Sdk
-command: deskhatch-spike
+command: deskhatch
 finish-args:
   - --share=network
   - --share=ipc
@@ -187,9 +187,7 @@ modules:
           - .git
           - native/build
           - deskhatch
-      # The runtime's glibc (2.42) has no tcpi_bytes_received in <netinet/tcp.h>; proposed to the Lead.
-      - type: patch
-        path: patches/vnc-linux-tcp-info.patch
+          - kde
       - type: file
         url: https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
         sha256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
@@ -209,9 +207,16 @@ modules:
         sha256: 91a4e10960a52bf5bf4b15aa2a2cddaff8a89d6cd903d3055bda4fd17de3356d
         dest: ghostty-sources
 
-  - name: deskhatch-spike
+  # The KDE front end; it also bundles ui/js (shared with the Omarchy front end).
+  - name: deskhatch
     buildsystem: cmake-ninja
     builddir: true
+    subdir: kde
     sources:
       - type: dir
-        path: spike
+        path: ..
+        skip:
+          - .git
+          - native
+          - deskhatch
+          - kde/build

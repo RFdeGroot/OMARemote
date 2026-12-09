@@ -1,0 +1,104 @@
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import QtQuick.Controls as QQC2
+import QtQuick.Layouts
+import org.kde.kirigami as Kirigami
+import DeskHatch
+
+// The connections list docked beside the session tabs while pinned: running sessions under Active,
+// the rest under their groups. The session area gives up this width.
+QQC2.Control {
+    id: root
+
+    // The connection of the session on screen.
+    property string currentConnection: ""
+    // A click on a running connection switches to its tab; any other connects.
+    signal switchRequested(string id)
+    signal connectRequested(string id)
+
+    function protocolIcon(p) {
+        return p === "ssh" ? "utilities-terminal" : p === "vnc" ? "krdc" : p === "gliff" ? "video-display" : "computer"
+    }
+
+    // [{title, connections}]: Active first, then each group, then those without one.
+    readonly property var sections: {
+        Sessions.sessions
+        const sorted = Store.connections.slice().sort(Store.byName)
+        const active = []
+        const byGroup = {}
+        const loose = []
+        for (const c of sorted) {
+            if (Sessions.activeFor(c.id).length > 0)
+                active.push(c)
+            else if (c.group)
+                (byGroup[c.group] = byGroup[c.group] || []).push(c)
+            else
+                loose.push(c)
+        }
+        const out = []
+        if (active.length > 0)
+            out.push({ title: qsTr("Active"), connections: active })
+        const groups = Object.keys(byGroup).sort((a, b) => a.localeCompare(b))
+        for (const g of groups)
+            out.push({ title: g, connections: byGroup[g] })
+        if (loose.length > 0)
+            out.push({ title: groups.length > 0 ? qsTr("Other") : qsTr("Connections"), connections: loose })
+        return out
+    }
+
+    Kirigami.Theme.colorSet: Kirigami.Theme.View
+    Kirigami.Theme.inherit: false
+    padding: 0
+    background: Rectangle { color: Kirigami.Theme.backgroundColor }
+
+    contentItem: QQC2.ScrollView {
+        contentWidth: availableWidth
+        ColumnLayout {
+            width: parent.width
+            spacing: 0
+            Repeater {
+                model: root.sections
+                ColumnLayout {
+                    id: section
+                    required property var modelData
+                    Layout.fillWidth: true
+                    spacing: 0
+                    Kirigami.ListSectionHeader { Layout.fillWidth: true; text: section.modelData.title }
+                    Repeater {
+                        model: section.modelData.connections
+                        QQC2.ItemDelegate {
+                            id: row
+                            required property var modelData
+                            readonly property bool running: Sessions.activeFor(modelData.id).length > 0
+                            Layout.fillWidth: true
+                            highlighted: modelData.id === root.currentConnection
+                            text: modelData.name || modelData.host
+                            icon.name: root.protocolIcon(modelData.protocol)
+                            onClicked: running ? root.switchRequested(modelData.id) : root.connectRequested(modelData.id)
+                            contentItem: RowLayout {
+                                spacing: Kirigami.Units.smallSpacing
+                                Kirigami.Icon {
+                                    source: row.icon.name
+                                    Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                                    Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                                }
+                                QQC2.Label { text: row.text; elide: Text.ElideRight; Layout.fillWidth: true }
+                                Rectangle {
+                                    visible: row.running
+                                    implicitWidth: Kirigami.Units.smallSpacing * 2
+                                    implicitHeight: implicitWidth
+                                    radius: width / 2
+                                    color: Sessions.stateFor(row.modelData.id) === "connected" ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.neutralTextColor
+                                }
+                            }
+                            QQC2.ToolTip.text: row.running ? qsTr("Show session") : qsTr("Connect")
+                            QQC2.ToolTip.visible: hovered
+                            QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
