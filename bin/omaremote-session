@@ -71,6 +71,7 @@ import math
 import os
 import random
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -1079,12 +1080,25 @@ def read_bounded(path, follow=True, limit=SYNC_MAX_BYTES):
     return raw
 
 
-def parse_json(raw):
+def _no_constant(name):
+    raise ValueError(f"{name} is no JSON number")
+
+
+def _finite_float(text):
+    value = float(text)
+    if value in (math.inf, -math.inf):
+        raise ValueError("a number too large for JSON")
+    return value
+
+
+def parse_json(raw, finite=False):
     """read_json_file's parse: UTF-8 JSON (bytes, or text) nested at most JSON_MAX_DEPTH deep
     (ValueError else). Every JSON that is not this program's own goes through here: json.loads
-    raises RecursionError (no ValueError) for "[[[[…"."""
+    raises RecursionError (no ValueError) for "[[[[…". finite: NaN, Infinity and numbers beyond a
+    float are refused too (json.loads takes them; what is written from them would not read back)."""
     try:
-        data = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
+        kinds = {"parse_constant": _no_constant, "parse_float": _finite_float} if finite else {}
+        data = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw, **kinds)
     except UnicodeDecodeError as e:
         raise ValueError(str(e)) from None
     except RecursionError:  # "[[[[…": a RuntimeError, which no caller expects
@@ -1251,7 +1265,9 @@ class Refused(ValueError):
 def store_counts(data):
     """What in connections.json's data is over its STORE_MAX_*: a list of sentences, empty if none."""
     conns = data.get("connections") or []
-    groups = set(data.get("groups") or {}) | {c.get("group") for c in conns if isinstance(c, dict) and c.get("group")}
+    # A group that is not text (a hand-edited file) is no group a name can be: not counted, never hashed.
+    groups = set(data.get("groups") or {}) | {c["group"] for c in conns if isinstance(c, dict)
+                                              and isinstance(c.get("group"), str) and c["group"]}
     over = []
     for what, n, limit in (("connections", len(conns), STORE_MAX_CONNECTIONS),
                            ("groups", len(groups), STORE_MAX_GROUPS),
@@ -1560,6 +1576,12 @@ def export_file(file_path, path=CONNECTIONS, now=None):
 
 STORE_OP_MAX_BYTES = 1 << 20     # what one op reads on stdin: the largest is a list of 2000 ids
 STORE_LOCK_WAIT = 10.0           # seconds an op waits for another one's lock
+STORE_STDIN_WAIT = 10.0          # seconds an op waits for its arguments to arrive (and end) on stdin
+STORE_UI_KEYS = 200              # entries of `ui` (the window keeps about a dozen)
+STORE_UI_BYTES = 64 << 10        # one `ui` value, as JSON
+STORE_UI_DEPTH = 8               # and its nesting (the file nests it two levels deeper still)
+STORE_ERROR_CHARS = 300          # an error answer is cut here: what an argument echoes never fills the answer
+STORE_TMP_STALE = 60             # seconds after which a .connections.json.*.tmp left by a killed write is swept
 STORE_QUICK_KEPT = 10            # quick connections kept (Store.quickKept)
 STORE_VERSION = 3                # "version" in connections.json
 STORE_TOP_KEYS = ("ui", "credentials", "groups", "connections", "trash", "deleted", "deletedGroups", "quick")
@@ -1607,7 +1629,9 @@ def js_truthy(v):
     return bool(v)
 
 
-_JS_NUMBER = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
+# Linear in the length (no two ways to split the digits: "1111…x" is refused in one pass).
+_JS_NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+_JS_NUMBER_MAX_CHARS = 400  # a longer string is no number here (the fields that take one are a few digits)
 
 
 def js_number(v):
@@ -1620,7 +1644,7 @@ def js_number(v):
         s = v.strip()
         if s == "":
             return 0
-        if not _JS_NUMBER.fullmatch(s):
+        if len(s) > _JS_NUMBER_MAX_CHARS or not _JS_NUMBER.fullmatch(s):
             return math.nan
         v = float(s)
     if isinstance(v, (int, float)):
@@ -1738,23 +1762,37 @@ def store_resolved(data, last_seen):
     with_id = lambda c: isinstance(c, dict) and js_truthy(c.get("id"))
     view = dict(data, credentials=[c for c in data["credentials"] if with_id(c)])
     last_seen = last_seen if isinstance(last_seen, dict) else {}
+    # An entry of a hand-edited file that cannot be resolved (an id that is a list, say) is left out
+    # of what the window shows, as one that has no id: the others still show.
+    junk = (TypeError, KeyError, AttributeError, ValueError, OverflowError)
+
+    def resolve(c):
+        try:
+            return store_resolve(c, view, last_seen)
+        except junk:
+            return None
     trash = []
     for t in data["trash"]:
         if isinstance(t, dict) and isinstance(t.get("connection"), dict) and js_truthy(t["connection"].get("id")):
-            c = store_resolve(t["connection"], view, last_seen)
+            c = resolve(t["connection"])
+            if c is None:
+                continue
             c["trashedAt"] = t["deleted"] if js_truthy(t.get("deleted")) else 0
             c["trashedFrom"] = t["from"] if js_truthy(t.get("from")) else "local"
             trash.append(c)
     quick = []
     for c in data["quick"]:
-        if with_id(c):
-            r = store_resolve(c, view, last_seen)
+        r = resolve(c) if with_id(c) else None
+        if r is not None:
             r["quick"] = True
-            r["lastConnected"] = r["lastConnected"] if js_truthy(r["lastConnected"]) \
-                else math.floor(js_num_or_zero(c.get("used")) / 1000)
+            try:
+                r["lastConnected"] = r["lastConnected"] if js_truthy(r["lastConnected"]) \
+                    else math.floor(js_num_or_zero(c.get("used")) / 1000)
+            except junk:
+                r["lastConnected"] = 0
             quick.append(r)
-    return {"connections": [store_resolve(c, view, last_seen) for c in data["connections"] if with_id(c)],
-            "trash": trash, "quick": quick}
+    conns = [r for r in (resolve(c) for c in data["connections"] if with_id(c)) if r is not None]
+    return {"connections": conns, "trash": trash, "quick": quick}
 
 
 def store_normalize(c, data):
@@ -1854,6 +1892,15 @@ def _check_fields(fields, what, connection):
     port = fields.get("port")
     if js_truthy(port) and isinstance(port, (int, str)) and not 0 < js_number(port) <= 65535:
         raise StoreRefused(f"{what}: port is not 1 to 65535")
+    if "scale" in fields:
+        scale = fields["scale"]
+        # "auto", or a percentage as a number or as digits (the editor offers 100 to 200; the
+        # session takes 100 to 500).
+        ok = scale == "auto" or (isinstance(scale, str) and scale.isascii() and scale.isdigit() and len(scale) <= 3
+                                 and 100 <= int(scale) <= 500) \
+            or (isinstance(scale, _NUMBER) and not isinstance(scale, bool) and scale == scale and 100 <= scale <= 500)
+        if not ok:
+            raise StoreRefused(f'{what}: scale is not "auto" or 100 to 500')
 
 
 def _check_connection(c, what="connection"):
@@ -1882,6 +1929,12 @@ def _taken_ids(data):
             taken.update(a for a in c.get("aliases") or [] if isinstance(a, str))
     taken.update(c.get("id") for c in data["credentials"] if isinstance(c, dict))
     return taken
+
+
+def _answer_ids(ids):
+    """The ids an answer lists (of entries dropped from the file): those that are ids. An entry of a
+    hand-edited file may hold anything, up to megabytes; no keyring password is kept under that."""
+    return [i for i in ids if isinstance(i, str) and ID_RE.match(i)]
 
 
 def _clone(v):
@@ -1955,7 +2008,7 @@ def store_trash(data, args, now):
     dropped = []
     if len(bin_) > STORE_MAX_TRASH:
         bin_.sort(key=lambda e: js_num_or_zero(e.get("deleted")) if isinstance(e, dict) else 0, reverse=True)
-        dropped = [_trash_id(e) for e in bin_[STORE_MAX_TRASH:] if _trash_id(e) is not None]
+        dropped = _answer_ids(_trash_id(e) for e in bin_[STORE_MAX_TRASH:])
         del bin_[STORE_MAX_TRASH:]
     data["trash"], data["deleted"] = bin_, gone
     return {"dropped": dropped}, True
@@ -2000,9 +2053,10 @@ def store_purge_old(data, args, now):
     old = [e["connection"]["id"] for e in data["trash"] if is_old(e)]
     if not old:
         return {"purged": []}, False
+    purged = _answer_ids(old)
     data["trash"] = [e for e in data["trash"] if not is_old(e)]
     data["deleted"] = {k: v for k, v in data["deleted"].items() if js_number(v) >= cutoff}
-    return {"purged": old}, True
+    return {"purged": purged}, True
 
 
 def store_touch(data, args, now):
@@ -2147,8 +2201,9 @@ def store_set_group(data, args, now):
 
 
 def store_move_to_group(data, args, now):
-    """move-to-group {ids, name}: into a group ("" for none). {moved: [{id, name, host, credential}]}:
-    the ones that moved, as they are now."""
+    """move-to-group {ids, name}: into a group ("" for none). {moved: [id], only?}: the ids that moved
+    (at most STORE_MAX_CONNECTIONS, so the answer is small whatever the fields hold), and for exactly
+    one: only = {name, host, credential}, as it is now (what the window says about it)."""
     _arg_names(args, ("ids", "name"), ("ids", "name"))
     ids, name = _arg_ids(args), _arg_group(args, empty=True)
     moved = []
@@ -2158,8 +2213,11 @@ def store_move_to_group(data, args, now):
         c["credential"] = store_credential_after_move(c, name, data)
         c["group"] = name
         c["modified"] = now
-        moved.append({k: c.get(k) for k in ("id", "name", "host", "credential") if k in c})
-    return {"moved": moved}, bool(moved)
+        moved.append(c)
+    answer = {"moved": [c["id"] for c in moved]}
+    if len(moved) == 1:
+        answer["only"] = {k: moved[0].get(k) for k in ("name", "host", "credential") if k in moved[0]}
+    return answer, bool(moved)
 
 
 def store_create_group(data, args, now):
@@ -2278,7 +2336,23 @@ def store_set_ui(data, args, now):
     """set-ui {key, value}: one entry of `ui`, window preferences; any other entry stays."""
     _arg_names(args, ("key", "value"), ("key", "value"))
     key = _arg_text(args, "key", LIMITS["standard"], empty=False)
-    data["ui"][key] = args["value"]
+    if key not in data["ui"] and len(data["ui"]) >= STORE_UI_KEYS:
+        raise StoreRefused(f"ui holds {STORE_UI_KEYS} entries already")
+    value = args["value"]
+    todo = [(value, 1)]
+    while todo:  # nesting, without recursion
+        v, depth = todo.pop()
+        if isinstance(v, (dict, list)):
+            if depth > STORE_UI_DEPTH:
+                raise StoreRefused(f"value is nested deeper than {STORE_UI_DEPTH}")
+            todo.extend((x, depth + 1) for x in (v.values() if isinstance(v, dict) else v))
+    try:
+        size = len(json.dumps(value, allow_nan=False, ensure_ascii=False).encode("utf-8"))
+    except (UnicodeEncodeError, ValueError):
+        raise StoreRefused("value is not text") from None
+    if size > STORE_UI_BYTES:
+        raise StoreRefused(f"value is larger than {STORE_UI_BYTES >> 10} KiB")
+    data["ui"][key] = value
     return {}, True
 
 
@@ -2317,6 +2391,7 @@ def store_locked(path, wait=None):
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
             raise StoreRefused("the lock file is not an ordinary file of this user's")
         deadline = time.monotonic() + (STORE_LOCK_WAIT if wait is None else wait)
+        pause = 0.002
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -2324,7 +2399,11 @@ def store_locked(path, wait=None):
             except BlockingIOError:
                 if time.monotonic() > deadline:
                     raise StoreRefused("another edit holds the store") from None
-                time.sleep(0.005)
+                # Backing off with jitter (2 ms up to 100 ms): many waiting edits do not all poll in
+                # step, and an edit that waits long polls rarely; the lock is never queued, so a
+                # fixed short poll by the others could starve one.
+                time.sleep(pause * random.uniform(0.5, 1.5))
+                pause = min(pause * 2, 0.1)
         yield
     finally:
         os.close(fd)  # releases the lock
@@ -2338,12 +2417,41 @@ def store_text(data):
     for key, value in data.items():
         out.setdefault(key, value)
     try:
-        raw = (json.dumps(out, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        # allow_nan=False: NaN and Infinity are no JSON (the window's JSON.parse refuses them).
+        raw = (json.dumps(out, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
     except (UnicodeEncodeError, ValueError, RecursionError):
         raise StoreRefused("the result is not text") from None
     if len(raw) > SYNC_MAX_BYTES:
         raise StoreRefused(f"the file would be larger than {SYNC_MAX_BYTES >> 20} MiB")
+    # What is written must read: through the reader's own checks, as `read connections` applies them
+    # (values nest deeper in the file than in the arguments, so a value that went in can be too deep).
+    try:
+        store_counts(store_shape(parse_json(raw)))
+    except (ValueError, TypeError, KeyError, AttributeError) as e:
+        raise StoreRefused(f"the result would not read back ({e})") from None
     return raw
+
+
+def store_sweep(path):
+    """The .connections.json.*.tmp files a write left when it was killed (named as store_write names
+    them, regular files of this user's, older than STORE_TMP_STALE): removed, under the lock."""
+    real = os.path.realpath(path)
+    folder, base = os.path.split(real)
+    mine = re.compile(r"^\." + re.escape(base) + r"\.[A-Za-z0-9_]{8}\.tmp$")
+    try:
+        names = os.listdir(folder or ".")
+    except OSError:
+        return
+    for name in names:
+        if not mine.match(name):
+            continue
+        full_path = os.path.join(folder, name)
+        try:
+            st = os.lstat(full_path)
+            if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and time.time() - st.st_mtime > STORE_TMP_STALE:
+                os.unlink(full_path)
+        except OSError:
+            pass
 
 
 def store_write(path, raw):
@@ -2372,6 +2480,8 @@ def store_write(path, raw):
         except OSError:
             pass
         raise
+    # The rename is done: the data is in place and the answer stays ok. Only the folder's entry may
+    # not have reached the disk yet if this fsync fails (a power cut now), which nothing can undo.
     try:
         dfd = os.open(os.path.dirname(real) or ".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
@@ -2380,6 +2490,11 @@ def store_write(path, raw):
             os.close(dfd)
     except OSError:
         pass
+
+
+def _short(text):
+    """An error text as the answer holds it: what an argument echoes (an unknown key, say) is cut."""
+    return text if len(text) <= STORE_ERROR_CHARS else text[:STORE_ERROR_CHARS] + "…"
 
 
 def store_op(op, args, path=None):
@@ -2392,13 +2507,21 @@ def store_op(op, args, path=None):
         if fn is None:
             raise StoreRefused(f"not a store op: {op}")
         with store_locked(path):
+            store_sweep(path)
+            if os.path.islink(path) and not os.path.exists(path):
+                # A link to nothing (a dotfile manager's, its target not there): the file is not
+                # absent, it is not mounted; writing would make a file where the user keeps none.
+                raise StoreRefused("connections.json is a link to a file that is not there, left as it is")
             try:
                 data = store_filled(read_store("connections", path)["data"])
-            except (OSError, ValueError) as e:
+            except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
                 raise StoreRefused(f"connections.json not read, left as it is: {e}") from None
-            version = data.get("version")
-            if isinstance(version, _NUMBER) and not isinstance(version, bool) and version > STORE_VERSION:
-                raise StoreRefused("connections.json was written by a newer OMARemote, left as it is")
+            if "version" in data:
+                version = data["version"]
+                if not isinstance(version, int) or isinstance(version, bool):
+                    raise StoreRefused("connections.json has a version that is not a whole number, left as it is")
+                if version > STORE_VERSION:
+                    raise StoreRefused("connections.json was written by a newer OMARemote, left as it is")
             answer, write = fn(data, args, now_ms())
             over = store_counts(data)
             if over:
@@ -2407,9 +2530,30 @@ def store_op(op, args, path=None):
                 store_write(path, store_text(data))
         return dict({"ok": True}, **answer)
     except StoreRefused as e:
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": _short(str(e))}
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        return {"ok": False, "error": _short(f"{type(e).__name__}: {e}")}
+
+
+def _read_stdin(stdin, limit, wait):
+    """At most limit bytes from stdin, up to its end, and no longer than `wait` seconds in all (a
+    caller that never closes the pipe is answered, not waited for: StoreRefused)."""
+    try:
+        fd = stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        return stdin.read(limit)  # not a descriptor (a test's buffer): nothing to wait for
+    deadline = time.monotonic() + wait
+    chunks, size = [], 0
+    while size < limit:
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
+            raise StoreRefused(f"the arguments did not arrive in {wait:g} s")
+        chunk = os.read(fd, min(65536, limit - size))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        size += len(chunk)
+    return b"".join(chunks)
 
 
 def store_command(op, stdin=None):
@@ -2417,10 +2561,10 @@ def store_command(op, stdin=None):
     STORE_OP_MAX_BYTES. Prints the answer; the exit code is 0 for ok."""
     stdin = stdin or sys.stdin.buffer
     try:
-        raw = stdin.read(STORE_OP_MAX_BYTES + 1)
+        raw = _read_stdin(stdin, STORE_OP_MAX_BYTES + 1, STORE_STDIN_WAIT)
         if len(raw) > STORE_OP_MAX_BYTES:
             raise StoreRefused(f"the arguments are larger than {STORE_OP_MAX_BYTES >> 10} KiB")
-        args = parse_json(raw) if raw.strip() else {}
+        args = parse_json(raw, finite=True) if raw.strip() else {}
         answer = store_op(op, args)
     except StoreRefused as e:
         answer = {"ok": False, "error": str(e)}
@@ -6106,10 +6250,14 @@ def main(argv):
         except OSError as e:
             print(json.dumps({"error": str(e), "broken": False}))
             return 1
-        except (ValueError, MemoryError) as e:
+        except (ValueError, MemoryError, TypeError, KeyError, AttributeError, RecursionError) as e:
             # Read and refused (broken): the window never writes over it, nor reads it again
             # until it changes. copied: `read connections` kept a copy in connections.json.broken.
-            why = "read " + OUT_OF_MEMORY if isinstance(e, MemoryError) else str(e)
+            # What no check foresaw (a value of a kind nobody writes, found deep in the file) is
+            # refused the same way: an answer, never a traceback.
+            why = "read " + OUT_OF_MEMORY if isinstance(e, MemoryError) else \
+                "connections.json: nested too deeply" if isinstance(e, RecursionError) else \
+                str(e) if isinstance(e, ValueError) else f"connections.json is not what OMARemote writes ({type(e).__name__}: {e})"
             print(json.dumps({"error": why, "broken": True, "copied": getattr(e, "copied", False)}))
             return 2
         return 0

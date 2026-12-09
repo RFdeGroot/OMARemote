@@ -82,11 +82,24 @@ tests/test_store_ops.py run both); the answer is what the function returned.
 | `create-group` | `{name}` | |
 | `rename-group` | `{from, to}` | |
 | `delete-group` | `{name}` | `count`: connections that left it |
-| `move-to-group` | `{ids, name}` (`""`: no group) | `moved`: `[{id, name, host, credential}]` |
+| `move-to-group` | `{ids, name}` (`""`: no group) | `moved`: ids that moved; `only`: `{name, host, credential}` as they are now, when exactly one moved (what the window says about it) |
 | `quick-connect` | `{spec: {protocol, host, port, username?, domain?, credential?, sshKey?}}` | `id` |
 | `save-quick` | `{id, connection?}`: the quick connection kept as an ordinary one | `id` of the new connection |
 | `forget-quick` | `{id}` | |
-| `set-ui` | `{key, value}`: one entry of `ui` | |
+| `set-ui` | `{key, value}`: one entry of `ui` (at most 200 entries, a value of 64 KiB as JSON and 8 levels deep) | |
+
+What is written must read: the new file goes through the reader's checks (`read connections`: nesting
+64, shape, counts) before it replaces the old one, else `ok: false` and nothing is written (values nest two
+or three levels deeper in the file than in the arguments). NaN, Infinity and numbers beyond a float are
+refused on stdin. `scale` (a connection's, a group's setting) is `"auto"` or 100 to 500. A `version` that is
+not a whole number is refused like a newer one. A `connections.json` that is a link to a file that is not
+there is not written (a link to a file that is, is written through). Arguments must arrive and end within
+10 s. Waiting for the lock is bounded (10 s) with backoff. A write killed midway leaves a
+`.connections.json.*.tmp`, swept (older than a minute) by the next edit. Error texts are cut at 300
+characters and the ids an answer lists (`dropped`, `purged`) are only well-formed ids, so an answer always
+fits `ANSWER_LIMITS["store"]`. A failed fsync of the folder after the rename still answers `ok` (the data is
+in place). `read resolved` leaves out an entry it cannot resolve; a file it cannot read at all answers
+`{"error", "broken": true}` as `read connections` does.
 
 Where Store.qml returns nothing for a target that is not there (`duplicate`, `restore`, `save-quick` of an
 id that does not exist) the answer is `ok: false` and the file is not written. An op that changes nothing

@@ -37,18 +37,30 @@ _loader.exec_module(session)
 
 T0 = 1_800_000_000_000  # the fake "now" of the first step (ms)
 DAY = 24 * 3600 * 1000
-STEP_MS = 300           # how long the QML run gives each step to write
+POLL_MS = 25            # how often the QML run looks whether the Store has settled
+SETTLE_POLLS = 4        # quiet polls (nothing read, nothing running) that make a step settled
+STEP_DEADLINE_S = 20    # one step that has not settled by then fails the run
+RUN_DEADLINE_S = 100    # the whole QML run
 
-# The QML run: starts when the Store has read its file, runs the steps one per tick (so each write
-# has landed, and the Store's own read of it has settled, before the next), then prints what Store
-# holds. A step is [function, arguments, now]; an argument "@N" is what step N returned.
+# The QML run: starts when the Store has read its file, then runs the steps one at a time. A step
+# that wrote different text waits for the Store's own re-read of the file (Store.parsed counts them;
+# a write of the very same text changes nothing, so no read comes) and for it to
+# be quiet before the next one starts, so a slow machine only makes the run slower, never different;
+# a step that never settles fails the run (FAIL). After each step it logs what the Store holds as it
+# writes it (STATE), the file as it stands then. A step is [function, arguments, now]; an argument
+# "@N" is what step N returned.
 SHELL = """import Quickshell
 import QtQuick
 import "store"
 ShellRoot {
     property var steps: JSON.parse(Quickshell.env("STEPS"))
     property int step: 0
-    property int waited: 0
+    property int polls: 0
+    property int stepPolls: 0
+    property int quiet: 0
+    property int parsedAt: 0
+    property bool mustParse: false
+    property bool finished: false
     property var results: []
     function subst(v) {
         if (typeof v === "string" && v.charAt(0) === "@")
@@ -63,34 +75,58 @@ ShellRoot {
         }
         return v
     }
+    function fail(why) {
+        console.log("FAIL " + why)
+        finished = true
+        Qt.quit()
+    }
+    function next() {
+        quiet = 0
+        stepPolls = 0
+        if (step < steps.length) {
+            var s = steps[step]
+            Store.clock = s[2]
+            var expected = Store.expected
+            parsedAt = Store.parsed
+            var r = Store[s[0]].apply(Store, subst(s[1]))
+            mustParse = Store.expected !== expected  // a write of other text: the file changes, the Store reads it
+            results.push(r === undefined ? null : r)
+            console.log("RES " + step + " " + JSON.stringify(r === undefined ? null : r))
+            console.log("STATE " + step + " " + JSON.stringify(Store.snapshot()))
+            step++
+            return
+        }
+        finished = true
+        console.log("VIEW " + JSON.stringify({ loaded: Store.loaded, broken: Store.broken,
+            connections: Store.connections, trash: Store.trashedConnections, quick: Store.quickConnections }))
+        done.start()
+    }
     Timer {
-        interval: %(step)d; running: true; repeat: true
+        interval: %(poll)d; running: true; repeat: true
         onTriggered: {
-            waited += %(step)d
-            if (!Store.loaded && waited < 8000)
+            if (finished)
                 return
-            if (step < steps.length) {
-                var s = steps[step]
-                Store.clock = s[2]
-                var r = Store[s[0]].apply(Store, subst(s[1]))
-                results.push(r === undefined ? null : r)
-                console.log("RES " + step + " " + JSON.stringify(r === undefined ? null : r))
-                step++
-                return
-            }
-            stop()
-            console.log("VIEW " + JSON.stringify({ loaded: Store.loaded, broken: Store.broken,
-                connections: Store.connections, trash: Store.trashedConnections, quick: Store.quickConnections }))
-            done.start()
+            polls++
+            stepPolls++
+            if (polls * %(poll)d > %(run)d * 1000)
+                return fail("the run took more than %(run)d s")
+            if (stepPolls * %(poll)d > %(stepmax)d * 1000)
+                return fail("step " + (step - 1) + " did not settle in %(stepmax)d s")
+            // Settled: read, nothing running, and (after a write) its re-read has come in.
+            var idle = Store.loaded && !Store.readerBusy && (!mustParse || Store.parsed > parsedAt)
+            quiet = idle ? quiet + 1 : 0
+            if (quiet >= %(quiet)d)
+                next()
         }
     }
-    Timer { id: done; interval: 800; onTriggered: Qt.quit() }
+    Timer { id: done; interval: 200; onTriggered: Qt.quit() }
 }
-""" % {"step": STEP_MS}
+""" % {"poll": POLL_MS, "quiet": SETTLE_POLLS, "stepmax": STEP_DEADLINE_S, "run": RUN_DEADLINE_S}
 
 
 def run_js(initial, steps, stamps=None):
-    """The steps through ui/Store.qml: (the file it wrote, what each step returned, the view)."""
+    """The steps through ui/Store.qml: (the file it wrote, what each step returned, the view, and what
+    the Store held after each step: the file as it is written then)."""
     with tempfile.TemporaryDirectory() as d:
         shell = os.path.join(d, "shell")
         os.makedirs(os.path.join(shell, "store"))
@@ -102,7 +138,16 @@ def run_js(initial, steps, stamps=None):
         assert self_check[0] >= 1 and self_check[1] == 1, self_check
         text = text.replace("Date.now()", "root.clock").replace("Math.random()", "root.random()")
         text = text.replace("    id: root\n", "    id: root\n    property real clock: 0\n    property int counter: 0\n"
-                            "    function random() { counter++; return (counter + 0.5) / 1e6 }\n", 1)
+                            "    property int parsed: 0\n    property bool readerBusy: reader.running || reader.again\n"
+                            "    function random() { counter++; return (counter + 0.5) / 1e6 }\n"
+                            "    property int expected: 0\n    property string lastText: \"\"\n"
+                            "    function noteWrite(text) { if (text !== lastText) expected++; lastText = text; file.setText(text) }\n"
+                            "    function snapshot() { return { version: 3, ui: ui, credentials: credentials, groups: groupSettings,"
+                            " connections: stored, trash: trash, deleted: deleted, deletedGroups: deletedGroups, quick: quick } }\n", 1)
+        assert text.count("        file.setText(JSON.stringify(") == 1
+        text = text.replace("        file.setText(JSON.stringify(", "        root.noteWrite(JSON.stringify(", 1)
+        assert text.count("        var answer = null\n") == 1
+        text = text.replace("        var answer = null\n", "        root.parsed++\n        var answer = null\n", 1)
         with open(os.path.join(shell, "store", "Store.qml"), "w") as f:
             f.write(text)
         shutil.copytree(os.path.join(UI, "js"), os.path.join(shell, "store", "js"))
@@ -123,10 +168,15 @@ def run_js(initial, steps, stamps=None):
                    STEPS=json.dumps([[s[0], s[1], s[2]] for s in steps]))
         proc = subprocess.run([QS, "-p", shell], env=env, capture_output=True, text=True, timeout=120)
         lines = (proc.stdout + proc.stderr).splitlines()
-        results = {}
+        results, states = {}, {}
         view = None
         for line in lines:
-            if "RES " in line:
+            if "FAIL " in line:
+                raise AssertionError("the Quickshell run failed: " + line.split("FAIL ", 1)[1])
+            if "STATE " in line:
+                n, text = line.split("STATE ", 1)[1].split(" ", 1)
+                states[int(n)] = json.loads(text)
+            elif "RES " in line:
                 n, text = line.split("RES ", 1)[1].split(" ", 1)
                 results[int(n)] = json.loads(text)
             elif "VIEW " in line:
@@ -134,7 +184,7 @@ def run_js(initial, steps, stamps=None):
         if view is None:
             raise AssertionError("no answer from Quickshell:\n" + proc.stderr[-2000:])
         with open(path) as f:
-            return json.load(f), [results.get(i) for i in range(len(steps))], view
+            return json.load(f), [results.get(i) for i in range(len(steps))], view, [states.get(i) for i in range(len(steps))]
 
 
 # Store.qml's function -> (the op, its arguments from the function's, how the answer reads like its return value)
@@ -162,7 +212,7 @@ OPS = {
     "createGroup": ("create-group", lambda n: {"name": n}, lambda a: None),
     "renameGroup": ("rename-group", lambda a, b: {"from": a, "to": b}, lambda a: None),
     "deleteGroup": ("delete-group", lambda n: {"name": n}, lambda a: a["count"]),
-    "moveToGroup": ("move-to-group", lambda ids, n: {"ids": ids, "name": n}, lambda a: _ids(a["moved"])),
+    "moveToGroup": ("move-to-group", lambda ids, n: {"ids": ids, "name": n}, lambda a: a["moved"]),
     "quickConnect": ("quick-connect", lambda spec: {"spec": spec}, lambda a: a["id"]),
     "saveQuick": ("save-quick", lambda i, c=None: dict({"id": i}, **({"connection": c} if c else {})),
                   lambda a: a.get("id", "")),
@@ -182,7 +232,8 @@ def _subst(v, results):
 
 
 def run_py(initial, steps, stamps=None):
-    """The same steps through store_op: (the file, what each step returned, the answers, the view)."""
+    """The same steps through store_op: (the file, what each step returned, the answers, the view, the
+    file after each step)."""
     with tempfile.TemporaryDirectory() as d:
         cfg = os.path.join(d, "omaremote")
         os.makedirs(cfg)
@@ -195,19 +246,21 @@ def run_py(initial, steps, stamps=None):
         def rand():
             counter[0] += 1
             return counter[0]
-        results, answers = [], []
+        results, answers, files = [], [], []
         with mock.patch.object(session, "now_ms", lambda: clock[0]), mock.patch.object(session, "store_random", rand):
             for name, args, now in steps:
                 clock[0] = now
                 op, convert, ret = OPS[name]
                 answer = session.store_op(op, convert(*_subst(args, results)), path)
                 answers.append(answer)
+                with open(path) as f:
+                    files.append(json.load(f))  # the file after this step, to compare with Store.qml's
                 # Where Store.qml finds nothing to do it returns "" (or nothing); the backend answers ok: false.
                 results.append(ret(answer) if answer["ok"] else ("" if name in ("duplicate", "saveQuick") else None))
         with open(path) as f:
             final = json.load(f)
         view = session.store_resolved(session.read_store("connections", path)["data"], stamps or {})
-        return final, results, answers, view
+        return final, results, answers, view, files
 
 
 def full(**kw):
@@ -221,10 +274,10 @@ def start_file():
     return {
         "version": 3,
         "ui": {"pinned": True, "sync": {"folder": "/sync", "future": 1}, "other": {"a": [1, 2]}},
-        "credentials": [{"id": "k1", "username": "svc", "domain": "ACME", "savePassword": True, "kx": 1},
+        "credentials": [{"id": "k1", "username": "svc", "domain": "ACME", "savePassword": True},
                         {"id": "k3", "username": "adm", "domain": "", "savePassword": False}],
-        "groups": {"Office": {"credential": "k1", "settings": {"display": "fixed", "width": 1280, "zz": 1},
-                              "modified": 5, "gx": "kept"},
+        "groups": {"Office": {"credential": "k1", "settings": {"display": "fixed", "width": 1280},
+                              "modified": 5},
                    "Lab": {"credential": "", "settings": {}, "modified": 6}},
         "connections": [
             {"id": "c1", "name": "Office DC", "host": "dc01.acme.lan", "group": "Office", "credential": "inherit",
@@ -244,8 +297,11 @@ def start_file():
             {"connection": {"id": "t1", "name": "Old", "host": "old.acme.lan"}, "deleted": T0 - 40 * DAY, "from": "local"},
             {"connection": {"id": "t2", "name": "Recent", "host": "rec.acme.lan", "group": "Office"},
              "deleted": T0 - 2 * DAY, "from": "laptop"},
+            # past 30 days and never restored: what purge-old takes (with the old tombstones)
+            {"connection": {"id": "t3", "name": "Ancient", "host": "anc.acme.lan"}, "deleted": T0 - 50 * DAY,
+             "from": "local"},
         ],
-        "deleted": {"t1": T0 - 40 * DAY, "t2": T0 - 2 * DAY, "t9": T0 - 35 * DAY},
+        "deleted": {"t1": T0 - 40 * DAY, "t2": T0 - 2 * DAY, "t3": T0 - 50 * DAY, "t9": T0 - 35 * DAY},
         "deletedGroups": {"Gone": 5},
         "quick": [{"id": "q1", "protocol": "rdp", "name": "qq.acme.lan", "host": "qq.acme.lan", "port": 3389,
                    "username": "", "domain": "", "credential": "custom", "group": "", "used": 1700000000000}],
@@ -269,6 +325,9 @@ def scenario():
                        savePassword=True, gatewaySavePassword=True, aliases=["x9"], future={"deep": [1]},
                        lastConnected=50, port=3390))
     add("upsert", full(id="", name="Plain", host="p1.acme.lan", protocol="vnc", port=""))
+    # a set's user name, domain and password flag do not stay on a connection that uses the set
+    add("upsert", full(id="", name="Via set", host="vs.acme.lan", credential="k1", username="zed", domain="D",
+                       savePassword=True))
     add("duplicate", "c5")
     add("duplicate", "c1")
     add("duplicate", "nope")
@@ -308,6 +367,8 @@ def scenario():
     add("moveToGroup", ["c5", "c6"], "")
     add("moveToGroup", ["c1", "c7"], "Office")
     add("moveToGroup", ["nope"], "Lab")
+    # custom, no user name of its own, into a group that has a set: it follows the group
+    add("moveToGroup", ["@3"], "Office")
     add("renameGroup", "Empty", "Renamed")
     add("renameGroup", "same", "same")
     add("renameGroup", "Ghost", "Spirit")
@@ -340,18 +401,26 @@ def same_json(test, a, b, msg=None):
     test.assertEqual(json.dumps(a, sort_keys=True, indent=1), json.dumps(b, sort_keys=True, indent=1), msg)
 
 
-@unittest.skipUnless(QS, "needs quickshell (qs)")
+if not QS:
+    # A skip is easy to miss: the parity run is the test that keeps the backend and Store.qml equal.
+    print("test_store_ops: SKIPPING the parity tests (ParityWithStoreQml): they need Quickshell (`qs` on PATH)",
+          file=sys.stderr)
+
+
+@unittest.skipUnless(QS, "needs Quickshell (qs): the parity tests of the backend against ui/Store.qml are NOT run")
 class ParityWithStoreQml(unittest.TestCase):
     def test_every_op_leaves_the_file_store_qml_leaves(self):
         steps = scenario()
         initial = start_file()
-        js_file, js_results, js_view = run_js(initial, steps)
-        py_file, py_results, answers, py_view = run_py(initial, steps)
+        js_file, js_results, js_view, js_states = run_js(initial, steps)
+        py_file, py_results, answers, py_view, py_states = run_py(initial, steps)
         # What they returned, step by step (a quirk shows by its step, not by a diff of the end).
         for i, step in enumerate(steps):
             if step[0] == "moveToGroup":
                 js_results[i] = _ids(js_results[i])  # Store.qml returns the connections, the backend a summary
             self.assertEqual(js_results[i], py_results[i], "step %d: %s %s -> %s" % (i, step[0], step[1], answers[i]))
+            # and the file after each step, not only at the end (a later step would cover for it)
+            same_json(self, js_states[i], py_states[i], "after step %d: %s %s" % (i, step[0], step[1]))
         same_json(self, js_file, py_file)
         self.assertTrue(len(py_file["connections"]) > 5)
 
@@ -370,8 +439,8 @@ class ParityWithStoreQml(unittest.TestCase):
         ]
         initial["groups"]["Lab"]["credential"] = "k3"
         stamps = {"c1": 200, "r6": 40, "r4": 10, "x": 5}
-        js_file, _, js_view = run_js(initial, [], stamps)
-        py_file, _, _, py_view = run_py(initial, [], stamps)
+        js_file, _, js_view, _ = run_js(initial, [], stamps)
+        py_file, _, _, py_view, _ = run_py(initial, [], stamps)
         for key in ("connections", "trash", "quick"):
             same_json(self, js_view[key], py_view[key], key)
         self.assertEqual(len(py_view["connections"]), len(initial["connections"]) - 1)
@@ -673,7 +742,7 @@ class Bounds(Case):
         self.assertEqual(code, 1)
         self.assertFalse(answer["ok"])
         self.assertIn("larger", answer["error"])
-        code, answer = cli(self.dir, "set-ui", None, raw=b'{"key": "k", "value": "' + b"x" * (1 << 19) + b'"}')
+        code, answer = cli(self.dir, "set-ui", None, raw=b'{"key": "k", "value": "' + b"x" * (50 << 10) + b'"}')
         self.assertEqual((code, answer), (0, {"ok": True}))
         self.assertNotEqual(self.raw(), before)
 
@@ -786,13 +855,11 @@ class Bounds(Case):
         self.assertEqual(len(self.get()["trash"]), 2000)
 
     def test_a_result_over_16_mib_is_refused(self):
-        for i in range(17):
-            answer = self.op("set-ui", {"key": "k%d" % i, "value": "x" * (1000 << 10)})
-            if not answer["ok"]:
-                self.assertIn("16 MiB", answer["error"])
-                break
-        else:
-            self.fail("a file over 16 MiB was written")
+        data = start_file()  # a file just under 16 MiB (one `ui` value is bounded, the file's own are not)
+        data["ui"].update({"big%d" % i: "x" * 1_046_000 for i in range(16)})
+        self.put(data)
+        self.assertLess(len(self.raw()), 16 << 20)
+        self.refused("set-ui", {"key": "k", "value": "x" * 60000}, "16 MiB")
         self.assertLessEqual(len(self.raw()), 16 << 20)
 
     def test_ids_the_backend_makes(self):
@@ -846,6 +913,309 @@ class NothingPrivateInArgv(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(session.main(["x", "store", "set-ui", "Secret Office PC"]), 2)
         self.assertEqual(out.getvalue(), "")
+
+
+def nested(depth, leaf=1):
+    """A list nested `depth` levels deep."""
+    v = leaf
+    for _ in range(depth):
+        v = [v]
+    return v
+
+
+class Hardening(Case):
+    """What the review of the first version found: a write that does not read back, answers that do
+    not fit, input that never ends, files left behind."""
+
+    def setUp(self):
+        super().setUp()
+        self.put(start_file())
+
+    # -- an op never writes a file the reader refuses
+
+    def test_what_is_written_reads_back_whatever_the_arguments_nest(self):
+        # values sit deeper in the file than in the arguments: each path, a value that went in fine
+        # makes a file `read connections` refuses (JSON_MAX_DEPTH 64)
+        for depth in (62, 63, 64, 70):
+            with self.subTest(op="set-ui", depth=depth):
+                self.refused("set-ui", {"key": "k", "value": nested(depth)})
+            with self.subTest(op="upsert", depth=depth):
+                self.refused("upsert", {"connection": full(id="", host="x.lan", unknown=nested(depth))})
+            with self.subTest(op="set-group", depth=depth):
+                self.refused("set-group", {"name": "Lab", "settings": {"scale": nested(depth)}})
+        self.ok("set-ui", {"key": "k", "value": 1})  # and the store still reads
+
+    def test_the_file_check_itself_refuses_a_value_too_deep(self):
+        # not the bounds of the ops: the round trip through the reader's own checks
+        data = session.store_filled(json.loads(json.dumps(start_file())))
+        data["ui"]["k"] = nested(63)
+        with self.assertRaises(session.StoreRefused) as caught:
+            session.store_text(data)
+        self.assertIn("read back", str(caught.exception))
+        data["ui"]["k"] = nested(62)
+        session.store_text(data)  # the file's own two levels above it, 64 in all: still read
+        # and the unknown key of a connection, at the depth where the file stops reading
+        for depth, readable in ((60, True), (61, True), (62, False)):
+            data = session.store_filled(json.loads(json.dumps(start_file())))
+            data["connections"][0]["unknown"] = nested(depth)
+            with self.subTest(depth=depth):
+                if readable:
+                    session.store_text(data)
+                else:
+                    with self.assertRaises(session.StoreRefused):
+                        session.store_text(data)
+
+    def test_a_value_that_is_no_number_is_refused_on_stdin_and_in_the_text(self):
+        before = self.raw()
+        for text in ("NaN", "Infinity", "-Infinity", "1e999", "-1e999"):
+            with self.subTest(text=text):
+                code, answer = cli(self.dir, "set-ui", None, raw=('{"key": "k", "value": %s}' % text).encode())
+                self.assertEqual(code, 1)
+                self.assertFalse(answer["ok"])
+                code, answer = cli(self.dir, "set-ui", None, raw=('{"key": "k", "value": [1, {"a": %s}]}' % text).encode())
+                self.assertEqual(code, 1)
+                self.assertFalse(answer["ok"])
+        self.assertEqual(self.raw(), before)
+        for text in ("NaN", "[Infinity]", '{"a": -Infinity}', "1e999"):
+            with self.assertRaises(ValueError):
+                session.parse_json(text, finite=True)
+        self.assertEqual(session.parse_json("[1, 2.5, 1e5]", finite=True), [1, 2.5, 100000.0])
+        data = session.store_filled(json.loads(json.dumps(start_file())))
+        data["ui"]["k"] = float("nan")
+        with self.assertRaises(session.StoreRefused):
+            session.store_text(data)  # even where the argument check let it by
+        self.assertNotIn(b"NaN", self.raw())
+
+    def test_scale_is_auto_or_a_percentage(self):
+        for scale in ("auto", "100", "150", "500", 100, 150, 150.5, 500):
+            with self.subTest(scale=scale):
+                self.ok("set-group", {"name": "Lab", "settings": {"scale": scale}})
+                self.ok("upsert", {"connection": full(id="c6", host="lab06.acme.lan", scale=scale)})
+        for scale in ("", "abc", "99", "501", "1e2", " 150", "１５０", "150\n", 99, 501, -150, True, False, None,
+                      float("nan"), [150], {"a": 1}, "9" * 400):
+            with self.subTest(scale=scale):
+                self.refused("set-group", {"name": "Lab", "settings": {"scale": scale}}, "scale")
+                self.refused("upsert", {"connection": full(id="c6", host="lab06.acme.lan", scale=scale)}, "scale")
+
+    # -- the numbers JavaScript reads from text
+
+    def test_a_long_string_of_digits_is_not_a_number_and_is_quick(self):
+        import time
+        for text in ("1" * 100_000 + "x", "1" * 100_000, "1." + "1" * 100_000 + "x", " " * 50_000 + "1" * 50_000 + "e"):
+            start = time.monotonic()
+            self.assertTrue(session.js_number(text) != session.js_number(text))  # NaN
+            self.assertLess(time.monotonic() - start, 1.0)
+        self.assertEqual(session.js_number("1" * 400), float("1" * 400))
+        self.assertEqual(session.js_number(" 12.5e1 "), 125)
+        self.assertEqual(session.js_number(".5"), 0.5)
+        self.assertEqual(session.js_number("5."), 5)
+        # the long string in a field: the op answers at once
+        start = time.monotonic()
+        self.refused("upsert", {"connection": full(id="", host="x.lan", port="1" * 100_000 + "x")})
+        self.assertLess(time.monotonic() - start, 2.0)
+
+    # -- junk in a hand-edited file: an answer, not a traceback
+
+    def test_read_resolved_leaves_out_what_it_cannot_resolve(self):
+        data = start_file()
+        data["connections"] += [{"id": ["a"], "host": "x.lan"}, {"id": "ok1", "host": "ok.lan", "group": ["x"]},
+                                {"id": {"a": 1}, "host": "y.lan"}, {"id": "ok2", "host": "ok2.lan"}]
+        data["quick"].append({"id": ["q"], "host": "q.lan"})
+        data["trash"].append({"connection": {"id": ["t"], "host": "t.lan"}, "deleted": 1})
+        self.put(data)
+        for what in ("connections", "resolved"):
+            with self.subTest(what=what):
+                done = subprocess.run([BIN, "read", what], capture_output=True, env=env_for(self.dir), timeout=60)
+                self.assertEqual(done.returncode, 0, done.stderr.decode()[-500:])
+                answer = json.loads(done.stdout)
+                self.assertNotIn("error", answer)
+        ids = [c["id"] for c in answer["connections"]]
+        self.assertIn("ok2", ids)
+        self.assertEqual(len(answer["connections"]), len(start_file()["connections"]) + 1)
+        self.assertEqual(len(answer["quick"]), 1)
+        self.assertEqual(len(answer["trash"]), len(start_file()["trash"]))
+
+    def test_read_answers_json_for_what_no_check_foresaw(self):
+        with mock.patch.object(session, "store_resolved", side_effect=TypeError("unhashable type: 'list'")):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), mock.patch.object(session, "CONNECTIONS", self.path):
+                with mock.patch.object(session, "read_store", side_effect=TypeError("unhashable type: 'list'")):
+                    rc = session.main(["x", "read", "resolved"])
+        self.assertEqual(rc, 2)
+        answer = json.loads(out.getvalue())
+        self.assertTrue(answer["broken"])
+        self.assertIn("unhashable", answer["error"])
+
+    def test_a_connection_whose_group_is_a_list_does_not_stop_the_counts(self):
+        data = start_file()
+        data["connections"].append({"id": "g1", "host": "g.lan", "group": ["x"]})
+        self.put(data)
+        self.assertEqual(session.store_counts(session.read_store("connections", self.path)["data"]), [])
+        self.ok("set-ui", {"key": "k", "value": 1})
+
+    # -- a link to nothing
+
+    def test_a_link_to_a_file_that_is_not_there_is_not_written_through(self):
+        os.unlink(self.path)
+        target = os.path.join(self.dir, "dotfiles", "connections.json")
+        os.makedirs(os.path.dirname(target))
+        os.symlink(target, self.path)
+        for op, args in (("set-ui", {"key": "k", "value": 1}), ("create-group", {"name": "G"})):
+            answer = self.op(op, args)
+            self.assertFalse(answer["ok"], answer)
+            self.assertIn("link", answer["error"])
+        self.assertFalse(os.path.exists(target))
+        self.assertEqual(os.listdir(os.path.dirname(target)), [])
+        self.assertTrue(os.path.islink(self.path))
+        # the target there again: written through, as before
+        with open(target, "w") as f:
+            json.dump(start_file(), f)
+        self.ok("set-ui", {"key": "k", "value": 1})
+        with open(target) as f:
+            self.assertEqual(json.load(f)["ui"]["k"], 1)
+
+    # -- the answer fits
+
+    def test_the_answer_of_a_move_of_two_thousand_fits(self):
+        data = start_file()
+        data["connections"] = [{"id": "m%d" % i, "name": "\u00e9" * 256, "host": "\u00e9" * 253, "group": "Lab",
+                                "credential": "inherit"} for i in range(2000)]
+        self.put(data)
+        code, answer = cli(self.dir, "move-to-group", {"ids": ["m%d" % i for i in range(2000)], "name": "Moved"})
+        self.assertEqual(code, 0, answer)
+        self.assertTrue(answer["ok"])
+        self.assertEqual(answer["moved"], ["m%d" % i for i in range(2000)])
+        self.assertNotIn("only", answer)
+        self.assertEqual({c["group"] for c in self.get()["connections"]}, {"Moved"})
+        # one connection: what the window says about it comes with the answer
+        code, answer = cli(self.dir, "move-to-group", {"ids": ["m5"], "name": "Lab"})
+        self.assertEqual(code, 0, answer)
+        self.assertEqual(answer["moved"], ["m5"])
+        self.assertEqual(set(answer["only"]), {"name", "host", "credential"})
+        self.assertEqual(answer["only"]["host"], "\u00e9" * 253)
+
+    def test_what_an_error_echoes_is_cut(self):
+        for op, args in (("set-ui", {"key" * 20000: 1}), ("set-group", {"name": "Lab", "settings": {"q" * 100000: 1}}),
+                         ("nope" * 100000, {})):
+            answer = self.op(op, args)
+            self.assertFalse(answer["ok"])
+            self.assertLess(len(answer["error"]), 400)
+        code, answer = cli(self.dir, "set-ui", {"x" * 500000: 1})
+        self.assertEqual(code, 1)
+        self.assertLess(len(json.dumps(answer)), 400)
+
+    def test_the_ids_an_answer_lists_are_ids(self):
+        data = start_file()
+        data["trash"] = [{"connection": {"id": "J" * 100000 + str(i), "host": "a"}, "deleted": 1 + i, "from": "local"}
+                         for i in range(20)] + [{"connection": {"id": "good", "host": "a"}, "deleted": 5}]
+        self.put(data)
+        answer = self.ok("purge-old", {})
+        self.assertEqual(answer["purged"], ["good"])
+        self.assertLess(len(json.dumps(answer)), 1000)
+
+    # -- ui
+
+    def test_ui_is_bounded(self):
+        for i in range(session.STORE_UI_KEYS - len(self.get()["ui"])):
+            self.ok("set-ui", {"key": "e%d" % i, "value": i})
+        self.assertEqual(len(self.get()["ui"]), session.STORE_UI_KEYS)
+        self.refused("set-ui", {"key": "one-too-many", "value": 1}, "entries")
+        self.ok("set-ui", {"key": "e1", "value": "changed"})  # one that is there still changes
+        self.assertEqual(self.get()["ui"]["e1"], "changed")
+
+    def test_a_ui_value_is_bounded_in_size_and_depth(self):
+        self.refused("set-ui", {"key": "k", "value": "x" * ((64 << 10) + 1)}, "larger")
+        self.refused("set-ui", {"key": "k", "value": ["x" * 1000] * 70}, "larger")
+        self.ok("set-ui", {"key": "k", "value": "x" * ((64 << 10) - 2)})  # with its quotes: 64 KiB
+        self.refused("set-ui", {"key": "k2", "value": nested(session.STORE_UI_DEPTH + 1)}, "nested")
+        self.refused("set-ui", {"key": "k2", "value": {"a": {"b": nested(session.STORE_UI_DEPTH)}}}, "nested")
+        self.ok("set-ui", {"key": "k2", "value": nested(session.STORE_UI_DEPTH)})
+
+    # -- the file's version
+
+    def test_a_version_that_is_not_a_whole_number_is_refused(self):
+        for version in ("9", "3", True, 3.5, None, [3], {"v": 3}):
+            data = start_file()
+            data["version"] = version
+            self.put(data)
+            with self.subTest(version=version):
+                self.refused("set-ui", {"key": "k", "value": 1}, "version")
+        data = start_file()
+        data["version"] = 2
+        self.put(data)
+        self.ok("set-ui", {"key": "k", "value": 1})
+        self.assertEqual(self.get()["version"], 3)
+
+    # -- what a killed write leaves
+
+    def test_a_stale_temporary_file_is_swept(self):
+        import time
+        old = os.path.join(self.cfg, ".connections.json.abcd1234.tmp")
+        fresh = os.path.join(self.cfg, ".connections.json.efgh5678.tmp")
+        other = os.path.join(self.cfg, ".connections.json.not-ours.tmp")
+        unrelated = os.path.join(self.cfg, ".other.json.abcd1234.tmp")
+        for path in (old, fresh, other, unrelated):
+            with open(path, "w") as f:
+                f.write("{")
+        stale = time.time() - 3600
+        for path in (old, other, unrelated):
+            os.utime(path, (stale, stale))
+        victim = os.path.join(self.dir, "victim")
+        with open(victim, "w") as f:
+            f.write("keep")
+        link = os.path.join(self.cfg, ".connections.json.link0000.tmp")
+        os.symlink(victim, link)
+        os.utime(link, (stale, stale), follow_symlinks=False)
+        folder = os.path.join(self.cfg, ".connections.json.dir00000.tmp")
+        os.mkdir(folder)
+        os.utime(folder, (stale, stale))
+        self.ok("set-ui", {"key": "k", "value": 1})
+        self.assertFalse(os.path.exists(old))
+        for kept in (fresh, other, unrelated, folder):
+            self.assertTrue(os.path.exists(kept), kept)
+        self.assertTrue(os.path.islink(link))  # a link is not a regular file: left, and not followed
+        with open(victim) as f:
+            self.assertEqual(f.read(), "keep")
+
+    # -- stdin and the lock do not wait for ever
+
+    def test_stdin_that_is_never_closed_is_not_waited_for(self):
+        import time
+        r, w = os.pipe()
+        os.write(w, b'{"key": "k", ')  # the caller started, and never ends
+        out = io.StringIO()
+        start = time.monotonic()
+        with os.fdopen(r, "rb") as stdin, mock.patch.object(session, "STORE_STDIN_WAIT", 0.5), \
+                contextlib.redirect_stdout(out):
+            rc = session.store_command("set-ui", stdin)
+        os.close(w)
+        self.assertEqual(rc, 1)
+        answer = json.loads(out.getvalue())
+        self.assertFalse(answer["ok"])
+        self.assertIn("did not arrive", answer["error"])
+        self.assertLess(time.monotonic() - start, 5)
+        # one that ends in time is read whole
+        r, w = os.pipe()
+        os.write(w, b'{"key": "k", "value": 4}')
+        os.close(w)
+        out = io.StringIO()
+        with os.fdopen(r, "rb") as stdin, mock.patch.object(session, "store_op", lambda op, args: dict(args, ok=True)), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(session.store_command("set-ui", stdin), 0)
+        self.assertEqual(json.loads(out.getvalue()), {"key": "k", "value": 4, "ok": True})
+
+    def test_a_waiting_edit_backs_off_with_jitter(self):
+        import time
+        sleeps = []
+        real_sleep = time.sleep
+        with session.store_locked(self.path), mock.patch.object(session, "STORE_LOCK_WAIT", 0.6), \
+                mock.patch.object(session.time, "sleep", lambda t: (sleeps.append(t), real_sleep(t))):
+            answer = session.store_op("set-ui", {"key": "k", "value": 1}, self.path)
+        self.assertFalse(answer["ok"])
+        # a fixed 5 ms poll would be about a hundred wakeups in 0.6 s
+        self.assertLess(len(sleeps), 30, sleeps)
+        self.assertGreater(max(sleeps), 0.05)
+        self.assertLessEqual(max(sleeps), 0.15)
 
 
 class UsageText(unittest.TestCase):
