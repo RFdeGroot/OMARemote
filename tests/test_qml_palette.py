@@ -20,6 +20,30 @@ def sources():
                 yield os.path.join(base, name)
 
 
+# The KDE front end's QML (kde/qml) is held to the same plain-text rule; main has no such folder.
+KDE_QML = os.path.join(os.path.dirname(UI), "kde", "qml")
+
+
+def text_sources():
+    """The QML files that show text: ui/, and the KDE front end's when the folder exists."""
+    for path in sources():
+        if path.endswith(".qml"):
+            yield path
+    if os.path.isdir(KDE_QML):
+        for base, _, files in os.walk(KDE_QML):
+            for name in sorted(files):
+                if name.endswith(".qml"):
+                    yield os.path.join(base, name)
+
+
+# Every element that shows text and guesses its format (Text and Kirigami's SelectableLabel: AutoText,
+# a full rich text; Label and Heading: StyledText).
+# ui/ has a Heading of its own (a Text that sets its format inside); only a qualified one, Kirigami's,
+# is checked there, and a bare one in kde/qml.
+TEXT_BLOCK = re.compile(r"^(\s*)(?:component \w+: )?(?:\w+\.(?:Text|Label|Heading|SelectableLabel)|Text|Label|SelectableLabel) \{\s*(.*)$")
+KDE_TEXT_BLOCK = re.compile(r"^(\s*)(?:component \w+: )?(?:\w+\.)?(?:Text|Label|Heading|SelectableLabel) \{\s*(.*)$")
+
+
 def code(text):
     """The text without comments, so a comment may still mention Color."""
     return re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.S)
@@ -64,13 +88,11 @@ class PlainText(unittest.TestCase):
 
     def test_every_text_is_plain(self):
         missing = []
-        for path in sources():
-            if not path.endswith(".qml"):
-                continue
+        for path in text_sources():
             with open(path, encoding="utf-8") as f:
                 lines = f.read().split("\n")
             for n, line in enumerate(lines):
-                block = re.match(r"^(\s*)(?:component \w+: )?Text \{\s*(.*)$", line)
+                block = (KDE_TEXT_BLOCK if path.startswith(KDE_QML) else TEXT_BLOCK).match(line)
                 if not block:
                     continue
                 if block.group(2).strip():  # Text { a: b; … } on one line
@@ -82,8 +104,18 @@ class PlainText(unittest.TestCase):
                             break
                         ok = ok or inner.strip().startswith("textFormat:")
                 if not ok:
-                    missing.append(f"{os.path.relpath(path, UI)}:{n + 1}")
+                    missing.append(f"{os.path.relpath(path, os.path.dirname(UI))}:{n + 1}")
         self.assertEqual(missing, [], "add textFormat: Text.PlainText")
+
+    def test_the_check_sees_labels_and_headings(self):
+        for line in ("    Label {", "  Kirigami.Heading {", "Controls.Label { text: x }", "    Text {",
+                     "    Kirigami.SelectableLabel {", "    component Foo: Label {"):
+            self.assertTrue(TEXT_BLOCK.match(line), line)
+        self.assertTrue(KDE_TEXT_BLOCK.match("    Heading {"))
+        self.assertFalse(TEXT_BLOCK.match("    Heading { text: x }"))
+        self.assertTrue(TEXT_BLOCK.match("  Kirigami.Heading { text: x }"))
+        for line in ("    TextField {", "    Labelled {", "    LabelButton {", "    HeadingBar {"):
+            self.assertFalse(TEXT_BLOCK.match(line), line)
 
 
 if __name__ == "__main__":

@@ -770,6 +770,30 @@ class Ssh(unittest.TestCase):
         with self.assertRaises(ValueError):
             session.build_ssh_command(self.ssh(host="-oProxyCommand=evil"))
 
+    def test_the_terminal_font_a_front_end_asks_for(self):
+        from unittest import mock
+
+        def font(value):
+            env = {} if value is None else {"OMAREMOTE_TERMINAL_FONT": value}
+            with mock.patch.dict(os.environ, env), mock.patch.object(session, "default_terminal", return_value="foot"), \
+                    mock.patch.object(session, "terminal_font_size", return_value=9.0):
+                if value is None:
+                    os.environ.pop("OMAREMOTE_TERMINAL_FONT", None)
+                lines = session.build_ssh_config(self.ssh())
+            return [l for l in lines if l.startswith("font=") or l.startswith("fontSize=")]
+        today = ["font=monospace", "fontSize=9"]
+        self.assertEqual(font(None), today)
+        self.assertEqual(font(""), today)
+        self.assertEqual(font("JetBrains Mono:11"), ["font=JetBrains Mono", "fontSize=11"])
+        self.assertEqual(font("Fira Code:10.5"), ["font=Fira Code", "fontSize=10.5"])
+        self.assertEqual(font("Mono:4"), ["font=Mono", "fontSize=4"])
+        self.assertEqual(font("Mono:72"), ["font=Mono", "fontSize=72"])
+        for bad in ("Mono", "Mono:", ":11", "Mono:3.9", "Mono:73", "Mono:0", "Mono:-9", "Mono:big", "Mono:1e1",
+                    "Mono:11\nclipboard=1", "Mo\x7fno:11", "Mono\r:11", "A:B:11", "Mono:11:",
+                    "x" * 129 + ":11", "Mono:11 ", "Mono:1000", "Mono:nan", "Mono:inf", "Mono:\u0661\u0661"):
+            self.assertEqual(font(bad), today, repr(bad))
+        self.assertIsNone(session.terminal_font_override("Mo\x00no:11"))  # an environment cannot hold it
+
     def test_config_lines(self):
         lines = session.build_ssh_config(self.ssh())
         self.assertEqual(lines[:2], ["arg=ssh", "arg=pc.lan"])
@@ -1512,9 +1536,21 @@ class Sync(unittest.TestCase):
         self.assertEqual(len(data["connections"]), 6)
         self.assertEqual(report["pendingDeletions"][0]["system"], "laptop")
         self.assertEqual(len(report["pendingDeletions"][0]["ids"]), 4)
+        allow = saw(report)
         data, report = session.merge(self.local(*conns), [self.remote(deleted=doomed)], self.NOW,
-                                     allow_deletions=("laptop",))
+                                     allow_deletions=allow)
         self.assertEqual(len(data["connections"]), 2)
+        self.assertEqual(report["pendingDeletions"], [])
+        # A system name alone, or another system's ids, allow nothing.
+        for old in (("laptop",), [{"system": "tablet", "ids": allow[0]["ids"]}], [{"system": "laptop"}], "laptop", 5):
+            data, report = session.merge(self.local(*conns), [self.remote(deleted=doomed)], self.NOW, allow_deletions=old)
+            self.assertEqual(len(data["connections"]), 6, old)
+            self.assertEqual(len(report["pendingDeletions"][0]["ids"]), 4, old)
+        # Later the same system deletes more: only what the user saw goes, the rest waits again.
+        more = {f"c{i}": 300 for i in range(5)}
+        data, report = session.merge(self.local(*conns), [self.remote(deleted=more)], self.NOW, allow_deletions=allow)
+        self.assertEqual(sorted(c["id"] for c in data["connections"]), ["c4", "c5"])
+        self.assertEqual(report["pendingDeletions"][0]["ids"], ["c4"])
 
     def test_groups_merge_but_keep_their_local_credentials(self):
         local = self.local(groups={"Servers": {"credential": "k1", "settings": {"gatewayUser": "gw"}, "modified": 1}})
@@ -1932,6 +1968,34 @@ class Sync(unittest.TestCase):
         self.assertEqual(limits[0][0], resource.RLIMIT_DATA)
         self.assertLessEqual(limits[0][1][0], session.FOREIGN_MAX_MEMORY)
         self.assertIn("out of memory", json.loads(out.getvalue())["error"])
+
+    def test_a_malformed_allowance_in_the_environment_allows_nothing_and_the_round_runs(self):
+        import contextlib
+        import io
+        import resource
+        from unittest import mock
+        asked = []
+
+        def fake(**kw):
+            asked.append(kw)
+            return {"data": {}, "report": {}}
+        good = [{"id": "c1", "key": "k"}]
+        for name, key in (("OMAREMOTE_ALLOW_ADDRESS", "allow_address"), ("OMAREMOTE_ALLOW_DELETIONS", "allow_deletions")):
+            for value, expect in (("notjson", ()), ("5", ()), ('"c1"', ()), ('{"a": 1}', ()), ("null", ()), ("", ()),
+                                  (json.dumps(good), tuple(good))):
+                asked.clear()
+                out = io.StringIO()
+                with mock.patch.dict(os.environ, {name: value}), mock.patch.object(session, "migrate_legacy", lambda: None), \
+                        mock.patch.object(session, "sync_folder", fake), \
+                        mock.patch.object(resource, "setrlimit", lambda kind, lim: None), \
+                        contextlib.redirect_stdout(out):
+                    self.assertEqual(session.main(["omaremote-session", "sync"]), 0, (name, value))
+                self.assertEqual(asked[0][key], expect, (name, value))
+                json.loads(out.getvalue())
+        # Entries of the wrong kind inside a list allow nothing either (and do not stop the merge).
+        local = {"connections": [], "groups": {}, "trash": [], "deleted": {}}
+        for junk in ([5, None, "x", [1], {"id": ["c1"], "key": {}}, {"system": 3, "ids": "c1"}],):
+            session.merge(local, [], 1000, allow_deletions=junk, allow_address=junk)
 
     def test_a_round_takes_in_at_most_so_many_bytes_in_all(self):
         # Each file under its own limit, together over the round's: the rest is not even parsed.
@@ -2902,6 +2966,16 @@ class NoInjection(unittest.TestCase):
         self.assertNotIn("\\u", text)
 
 
+def accepted(report):
+    """What the window sends for Accept: each pending change as shown (its id and its key)."""
+    return [{"id": p["id"], "key": p["key"]} for p in report["pendingAddress"]]
+
+
+def saw(report):
+    """What the window sends for "Trash them": each pending deletion as shown (system and ids)."""
+    return [{"system": p["system"], "ids": p["ids"]} for p in report["pendingDeletions"]]
+
+
 class AddressGuard(unittest.TestCase):
     """A synced change to where a connection points waits for the user when this system signs in
     there with saved credentials: they would go to the new address."""
@@ -2924,7 +2998,7 @@ class AddressGuard(unittest.TestCase):
         self.assertEqual((report["pendingAddress"][0]["from"], report["pendingAddress"][0]["to"]),
                          ("files.lan", "evil.example"))
         data, report = session.merge(local, [self.remote(self.c(host="evil.example", modified=200))], 1000,
-                                     allow_address=("c1",))
+                                     allow_address=accepted(report))
         self.assertEqual(data["connections"][0]["host"], "evil.example")
         self.assertEqual(report["pendingAddress"], [])
 
@@ -2977,7 +3051,7 @@ class AddressGuard(unittest.TestCase):
             data, report = session.merge(local, [incoming], 1000)
             self.assertEqual([p["id"] for p in report["pendingAddress"]], ["c1"], setting)
             self.assertNotEqual(data["connections"][0].get("group"), "Evil", setting)
-            data, report = session.merge(local, [incoming], 1000, allow_address=("c1",))
+            data, report = session.merge(local, [incoming], 1000, allow_address=accepted(report))
             self.assertEqual(data["connections"][0]["group"], "Evil", setting)
 
     def test_a_move_into_a_group_that_just_gained_sharing_waits(self):
@@ -3012,7 +3086,7 @@ class AddressGuard(unittest.TestCase):
             data, report = session.merge(local, [incoming], 1000)
             self.assertEqual([p["id"] for p in report["pendingAddress"]], ["c1"], change)
             self.assertEqual((data["connections"], len(data["trash"]), report["restored"]), ([], 1, []), change)
-            data, report = session.merge(local, [incoming], 1000, allow_address=("c1",))
+            data, report = session.merge(local, [incoming], 1000, allow_address=accepted(report))
             self.assertEqual(report["restored"], ["Files"], change)
             self.assertEqual(data["connections"][0]["username"], "alice", change)
 
@@ -3160,6 +3234,69 @@ class AddressGuard(unittest.TestCase):
         self.assertEqual([p["id"] for p in report["pendingAddress"]], ["group:G"])
         self.assertEqual(data["groups"]["G"]["settings"]["gateway"], "gw.lan")
 
+    def test_an_accept_names_what_the_user_saw(self):
+        local = self.local(self.c(savePassword=True, username="alice"))
+        shown = self.remote(self.c(host="new.example.com", modified=200))
+        _, report = session.merge(local, [shown], 1000)
+        allow = accepted(report)
+        self.assertEqual(list(allow[0]), ["id", "key"])
+        self.assertEqual(report["pendingAddress"][0]["to"], "new.example.com")
+        # The peer's file moved the same id on while the round waited: pending again, not taken.
+        moved = self.remote(self.c(host="evil.example", modified=300))
+        data, report = session.merge(local, [moved], 1000, allow_address=allow)
+        self.assertEqual(data["connections"][0]["host"], "files.lan")
+        self.assertEqual([(p["id"], p["to"]) for p in report["pendingAddress"]], [("c1", "evil.example")])
+        # An old plain-id allowance allows nothing.
+        for old in (["c1"], [{"id": "c1"}], [{"id": "c1", "key": 5}], [{"id": "c1", "to": "new.example.com"}],
+                    [["c1", "new.example.com"]], "c1", 5, None):
+            data, report = session.merge(local, [shown], 1000, allow_address=old)
+            self.assertEqual(data["connections"][0]["host"], "files.lan", old)
+            self.assertEqual(len(report["pendingAddress"]), 1, old)
+        data, _ = session.merge(local, [shown], 1000, allow_address=allow)
+        self.assertEqual(data["connections"][0]["host"], "new.example.com")
+
+    def test_an_accept_holds_for_the_address_not_its_text(self):
+        # The display text hides a default port: files.lan -> evil.example reads the same as the same
+        # host on 5900 or as vnc. The accept names the whole address.
+        local = self.local(self.c(savePassword=True, username="alice"))
+        shown = self.remote(self.c(host="evil.example", modified=200))
+        _, report = session.merge(local, [shown], 1000)
+        allow = accepted(report)
+        for change in (dict(port=5900), dict(protocol="vnc", port=5900), dict(port=22, protocol="ssh"),
+                       dict(gateway="g.example"), dict(kdc="k.example"), dict(gateway="g via KDC k"),
+                       dict(homeDrive=True)):
+            moved = self.remote(self.c(host="evil.example", modified=300, **change))
+            data, report = session.merge(local, [moved], 1000, allow_address=allow)
+            self.assertEqual(data["connections"][0]["host"], "files.lan", change)
+            self.assertEqual(len(report["pendingAddress"]), 1, change)
+        # The ambiguous gateway/KDC texts have different keys.
+        a = session._address_key({"gateway": "g via KDC k"})
+        b = session._address_key({"gateway": "g", "kdc": "k"})
+        self.assertNotEqual(a, b)
+        self.assertEqual(session._address_key({"host": "x.lan", "port": 3389, "protocol": "rdp"}),
+                         session._address_key({"host": "X.lan", "protocol": "rdp"}))
+
+    def test_a_group_accept_holds_for_the_settings_not_their_text(self):
+        local = self.local(self.c(group="G", savePassword=True),
+                           groups={"G": {"credential": "", "settings": {}, "modified": 1}})
+        def theirs(settings, deleted=False):
+            inc = self.remote(groups={"G": {"settings": settings, "modified": 9}})
+            return dict(inc, groups={}, deletedGroups={"G": 9}) if deleted else inc
+        _, report = session.merge(local, [theirs({"gateway": "gw.lan"})], 1000)
+        allow = accepted(report)
+        data, _ = session.merge(local, [theirs({"gateway": "gw.lan"})], 1000, allow_address=allow)
+        self.assertEqual(data["groups"]["G"]["settings"]["gateway"], "gw.lan")
+        for other in ({"gateway": "gw.lan", "kdc": "k.lan"}, {"gateway": "evil.example"}, {"gateway": "gw.lan", "homeDrive": True}):
+            data, report = session.merge(local, [theirs(other)], 1000, allow_address=allow)
+            self.assertEqual(data["groups"]["G"]["settings"], {}, other)
+            self.assertEqual(len(report["pendingAddress"]), 1, other)
+        # A deleted group has a key of its own: an Accept for a settings change does not delete it.
+        local2 = self.local(self.c(group="G", savePassword=True),
+                            groups={"G": {"credential": "", "settings": {"gateway": "gw.lan"}, "modified": 1}})
+        data, report = session.merge(local2, [theirs({}, deleted=True)], 1000, allow_address=allow)
+        self.assertIn("G", data["groups"])
+        self.assertEqual(report["pendingAddress"][0]["to"], "(group deleted)")
+
     def test_a_synced_group_deletion_that_loosens_waits(self):
         for settings in ({"gateway": "gw.lan"}, {"kdc": "kdc.lan"}, {"security": "nla"}):
             local = self.local(self.c(group="G", savePassword=True),
@@ -3169,7 +3306,7 @@ class AddressGuard(unittest.TestCase):
             self.assertEqual([p["id"] for p in report["pendingAddress"]], ["group:G"], settings)
             self.assertIn("G", data["groups"], settings)
             self.assertNotIn("G", data["deletedGroups"], settings)
-            data, _ = session.merge(local, [incoming], 1000, allow_address=("group:G",))
+            data, _ = session.merge(local, [incoming], 1000, allow_address=accepted(report))
             self.assertNotIn("G", data["groups"], settings)
         # Nobody signs in through it, or it held nothing that matters: it just goes.
         for member, settings in (({}, {"gateway": "gw.lan"}), ({"savePassword": True}, {"audio": "off"})):

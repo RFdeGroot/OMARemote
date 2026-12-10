@@ -40,8 +40,7 @@ so closing the window never closes a remote desktop.
   omaremote-session hypr-hotkeys         write ~/.config/hypr/omaremote.lua when Settings allow it
   omaremote-session export <file|folder> connections and groups to a file (no user names or passwords)
   omaremote-session import <file>        merge an export: prints the result for the UI, JSON
-  omaremote-session sync [--allow-deletions <system,…>] [--allow-address <id,…>]
-                                         one round of folder sync, JSON for the UI
+  omaremote-session sync                 one round of folder sync, JSON for the UI
   omaremote-session system-name          this system's name in the sync folder
   omaremote-session read connections|favourites|last-connected|resolved|log <session id>   one of OMARemote's files, bounded, JSON
   omaremote-session store <op>           one edit of connections.json (upsert, trash, set-group, …): the
@@ -591,6 +590,17 @@ def _describe_address(c, other=None):
     return out
 
 
+def _address_key(c, *extra):
+    """A canonical, unambiguous name for an address as a session would use it: protocol, host,
+    effective port, gateway, KDC, every sharing switch and the copied-passwords switch (and extra).
+    What the user accepts is this key, never the display text (which hides default ports and reads
+    "a via KDC b" for both a gateway of that name and a gateway plus KDC)."""
+    text = json.dumps([str(c.get("protocol") or ""), *_address({}, c),
+                       [bool(_shares(c, k)) for k, _ in SHARING_KEYS], c.get("clipboardPasswords") is True,
+                       *extra], separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()[:32]
+
+
 def _widens(theirs, mine):
     """Whether a synced change points elsewhere, or switches on sharing with the server."""
     return _address({}, theirs) != _address({}, mine) or any(_shares(theirs, k) and not _shares(mine, k)
@@ -619,12 +629,18 @@ def _signs_in_here(conn, groups):
     return mode not in ("custom", "new")
 
 
+def _entries(allowed):
+    """The dict entries of an allowance list; anything else in it, or a list that is none, is nothing."""
+    return [a for a in allowed if isinstance(a, dict)] if isinstance(allowed, (list, tuple)) else []
+
+
 def merge(local, incoming, now=None, allow_deletions=(), allow_address=()):
     """Merges other systems' files into connections.json's data. Returns (data, report).
 
     allow_deletions names systems whose mass deletion the user confirmed; allow_address the
-    connection ids (and "group:<name>"s) whose new address the user accepted, or "*" for all (a
-    file the user imported by hand)."""
+    changes the user accepted, each {"id": connection id or "group:<name>", "key": the key of the
+    pendingAddress entry they saw}, or "*" for all (a file the user imported by hand). allow_deletions
+    holds {"system": ..., "ids": [...]}: the deletions the user saw, and no others."""
     now = now if now is not None else now_ms()
     data = json.loads(json.dumps(local))
     conns = data.setdefault("connections", [])
@@ -634,7 +650,19 @@ def merge(local, incoming, now=None, allow_deletions=(), allow_address=()):
     gone_groups = data.setdefault("deletedGroups", {})
     report = {"added": [], "updated": [], "restored": [], "trashed": [], "pendingDeletions": [],
               "pendingAddress": [], "errors": []}
-    address_ok = lambda key: allow_address == "*" or key in allow_address
+    # What the user accepted is a change as shown to them: {"id": ..., "key": <the "key" of that
+    # report.pendingAddress entry>}. It holds only while the incoming change has the same key; a
+    # plain id or anything malformed allows nothing, so an old Accept can never widen.
+    accepted = set()
+    if allow_address != "*":
+        accepted = {(a["id"], a["key"]) for a in _entries(allow_address)
+                    if isinstance(a.get("id"), str) and isinstance(a.get("key"), str)}
+    address_ok = lambda key, address: allow_address == "*" or (key, address) in accepted
+    # The deletions the user saw: system -> ids.
+    deletable = {}
+    for a in _entries(allow_deletions):
+        if isinstance(a.get("system"), str) and isinstance(a.get("ids"), list):
+            deletable.setdefault(a["system"], set()).update(i for i in a["ids"] if isinstance(i, str))
 
     # The group names here (groups' own and connections'): counted again at each file and once its
     # groups are merged, then kept as connections arrive, so room() never scans.
@@ -667,14 +695,16 @@ def merge(local, incoming, now=None, allow_deletions=(), allow_address=()):
         or with a gateway or sharing of its own, counts), and this system signs in there, before or
         after it (new: old's sign-in with ic's fields)."""
         was, will = _effective(old, groups_before), _effective(ic, groups)
-        if not _widens(will, was) or address_ok(old["id"]) \
-                or not (_signs_in_here(old, groups_before) or _signs_in_here(new, groups)):
+        if not _widens(will, was) or not (_signs_in_here(old, groups_before) or _signs_in_here(new, groups)):
+            return False
+        # This system's own switch stays through the change: the new address would get it too.
+        shown = dict(will, clipboardPasswords=old.get("clipboardPasswords"))
+        key = _address_key(shown)
+        if address_ok(old["id"], key):
             return False
         report["pendingAddress"].append({
             "system": system, "id": old["id"], "name": old.get("name") or old.get("host"),
-            "from": _describe_address(was, will),
-            # This system's own switch stays through the change: the new address would get it too.
-            "to": _describe_address(dict(will, clipboardPasswords=old.get("clipboardPasswords")), was)})
+            "from": _describe_address(was, will), "to": _describe_address(shown, was), "key": key})
         return True
 
     def members(name):
@@ -758,13 +788,14 @@ def merge(local, incoming, now=None, allow_deletions=(), allow_address=()):
             # (its gateway takes the member's saved password, or a saved gateway password).
             # A group new here is checked too: a connection here may already name it.
             signs_in = (mine or {}).get("credential") or any(_signs_in_here(c, groups) for c in members(name))
-            if signs_in and not address_ok("group:" + name) \
+            copied = any(c.get("clipboardPasswords") is True for c in members(name))
+            to = _describe_address(theirs_settings) + (", with copied passwords" if copied else "")
+            key = _address_key(dict(theirs_settings, clipboardPasswords=copied or None), "group")
+            if signs_in and not address_ok("group:" + name, key) \
                     and _widens(theirs_settings, (mine or {}).get("settings") or {}):
                 report["pendingAddress"].append({
                     "system": system, "id": "group:" + name, "name": "group " + name,
-                    "from": _describe_address((mine or {}).get("settings") or {}),
-                    "to": _describe_address(theirs_settings) + (", with copied passwords" if any(
-                        c.get("clipboardPasswords") is True for c in members(name)) else "")})
+                    "from": _describe_address((mine or {}).get("settings") or {}), "to": to, "key": key})
                 continue
             mine = dict(mine or {})
             kept = {k: v for k, v in (mine.get("settings") or {}).items() if k in GROUP_LOCAL_SETTINGS}
@@ -791,10 +822,11 @@ def merge(local, incoming, now=None, allow_deletions=(), allow_address=()):
                 settings = mine.get("settings") or {}
                 loosens = any(_address({}, settings)) or settings.get("security") in ("nla", "tls")
                 signs_in = mine.get("credential") or any(_signs_in_here(c, groups) for c in members(name))
-                if loosens and signs_in and not address_ok("group:" + name):
+                if loosens and signs_in and not address_ok("group:" + name, _address_key({}, "group deleted")):
                     report["pendingAddress"].append({
                         "system": system, "id": "group:" + name, "name": "group " + name,
-                        "from": _describe_address(settings), "to": "(group deleted)"})
+                        "from": _describe_address(settings), "to": "(group deleted)",
+                        "key": _address_key({}, "group deleted")})
                     continue
                 del groups[name]
             gone_groups[name] = max(gone_groups.get(name, 0), when)
@@ -951,10 +983,14 @@ def merge(local, incoming, now=None, allow_deletions=(), allow_address=()):
                 # Known here (deleted already, or in the trash): passed on to others. An id never
                 # seen here is not kept (see known_groups).
                 deleted[cid] = max(deleted.get(cid, 0), when)
-        if doomed and len(doomed) > max(3, len(conns) // 4) and system not in allow_deletions:
-            report["pendingDeletions"].append({"system": system, "ids": [conns[at]["id"] for at in doomed],
-                                               "names": [conns[at].get("name") or conns[at].get("host") for at in doomed]})
-            continue
+        if doomed and len(doomed) > max(3, len(conns) // 4):
+            # Only the deletions the user saw (this system's, by id) go ahead; any others wait.
+            seen = deletable.get(system, set())
+            rest = [at for at in doomed if conns[at]["id"] not in seen]
+            if rest:
+                report["pendingDeletions"].append({"system": system, "ids": [conns[at]["id"] for at in rest],
+                                                   "names": [conns[at].get("name") or conns[at].get("host") for at in rest]})
+                doomed = {at: w for at, w in doomed.items() if at not in set(rest)}
         for at, when in doomed.items():
             c = conns[at]
             trash.append({"connection": c, "deleted": when, "from": system})
@@ -4161,6 +4197,28 @@ def terminal_font_size(terminal=None, fallback=9.0):
     return fallback
 
 
+TERMINAL_FONT_FAMILY_MAX = 128
+TERMINAL_FONT_SIZE_RANGE = (4.0, 72.0)
+
+
+def terminal_font_override(value=None):
+    """(family, size) from OMAREMOTE_TERMINAL_FONT="Family:size" (a front end that has its own
+    terminal font setting), or None: unset, or anything that is not a plain family (printable, no
+    line breaks or other control characters, no colon, bounded) and a number from 4 to 72."""
+    value = os.environ.get("OMAREMOTE_TERMINAL_FONT") if value is None else value
+    if not value or not isinstance(value, str) or CONTROL_RE.search(value):
+        return None
+    family, sep, size = value.rpartition(":")
+    family = family.strip()
+    if not sep or not family or ":" in family or len(family) > TERMINAL_FONT_FAMILY_MAX \
+            or not family.isprintable() or not re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,2})?", size):
+        return None
+    number = float(size)
+    if not TERMINAL_FONT_SIZE_RANGE[0] <= number <= TERMINAL_FONT_SIZE_RANGE[1]:
+        return None
+    return family, number
+
+
 # How fast an SSH tab scrolls, as Ghostty does with its mouse-scroll-multiplier: lines a wheel notch
 # moves (discrete) and a factor on a trackpad's pixels (precision). Read only when Ghostty is the
 # default terminal: other terminals' multipliers count differently (Omarchy sets foot's to 7).
@@ -4842,7 +4900,8 @@ def build_ssh_config(conn):
     notifications = terminal_notifications(terminal)
     progress = terminal_progress(terminal)
     ligatures, features = terminal_ligatures(terminal)
-    lines += [f"host={check_host(conn['host'])}", "font=monospace", f"fontSize={terminal_font_size(terminal):g}",
+    font, font_size = terminal_font_override() or ("monospace", terminal_font_size(terminal))
+    lines += [f"host={check_host(conn['host'])}", f"font={font}", f"fontSize={font_size:g}",
               f"scrollWheel={wheel:g}", f"scrollTouch={touch:g}", f"scrollbackBytes={size}",
               *([f"scrollback={rows}"] if rows is not None else []), f"theme={THEME_TERMINAL}",
               f"cursorStyle={cursor}", *([f"cursorBlink={int(blink)}"] if blink is not None else []),
@@ -6344,13 +6403,18 @@ def main(argv):
             return 1
         return 0
     if cmd == "sync":
-        allow =rest[rest.index("--allow-deletions") + 1].split(",") if "--allow-deletions" in rest[:-1] else ()
-        address = rest[rest.index("--allow-address") + 1].split(",") if "--allow-address" in rest[:-1] else ()
         # The UI passes them in the environment (JSON lists): system and group names never go on a
-        # command line, which other accounts can read.
+        # command line, which other accounts can read. Anything that is not a list is no allowance;
+        # the round still runs.
+        allow, address = (), ()
         try:
-            allow = tuple(allow) + tuple(json.loads(os.environ.get("OMAREMOTE_ALLOW_DELETIONS") or "[]"))
-            address = tuple(address) + tuple(json.loads(os.environ.get("OMAREMOTE_ALLOW_ADDRESS") or "[]"))
+            got = json.loads(os.environ.get("OMAREMOTE_ALLOW_DELETIONS") or "[]")
+            allow = tuple(got) if isinstance(got, list) else ()
+        except ValueError:
+            pass
+        try:
+            got = json.loads(os.environ.get("OMAREMOTE_ALLOW_ADDRESS") or "[]")
+            address = tuple(got) if isinstance(got, list) else ()
         except ValueError:
             pass
         limit_memory()

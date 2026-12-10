@@ -220,6 +220,11 @@ an audit after two sync findings in a row found six more), and add the class her
   replaced by its full name only as `<that name>.<a domain>`, never by a CNAME elsewhere; a typed
   domain maps only to a realm whose first label it is. And what is added never replaces what the
   saved values already matched (a child-domain host kept its parent domain). (0.11.1)
+- **Kirigami's text elements guess their format too.** `SelectableLabel` (inside `PromptDialog`
+  subtitles and `InlineMessage`) is a TextEdit whose `textFormat` defaults to AutoText, full rich
+  text; a `Label` defaults to StyledText. Set `PlainText` explicitly on every one that shows remote
+  or stored text (names, errors, paths). tests/test_qml_palette.py checks `Text`, `Label`, `Heading`
+  and `SelectableLabel` in ui/ and, where it exists, kde/qml.
 
 ## Then
 

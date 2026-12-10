@@ -55,18 +55,56 @@ Singleton {
 
     // ---------------------------------------------------------------- folder sync
 
+    // What the user allowed belongs to exactly one round: it is set when that round starts and
+    // cleared when it ends, however it ends. Each allowance names what the user saw, and the
+    // backend takes nothing else: allow = [{system, ids}] (deletions), allowAddress = [{id, key}]
+    // (the `key` of that pendingAddress entry).
     property var allow: []
     property var allowAddress: []
+    // An answer that came while a round ran (or an editor was open): [{at, entry}], sent with the
+    // next round if it comes within waitTimeout (ms), else dropped; cleared when sync stops.
+    property var waitingAllow: []
+    property var waitingAddress: []
+    property int waitTimeout: 60000
+
+    function sameDeletion(x, y) { return x.system === y.system && JSON.stringify(x.ids) === JSON.stringify(y.ids) }
+    function sameAddress(x, y) { return x.id === y.id && x.key === y.key }
+
+    function clearWaiting() {
+        root.waitingAllow = []
+        root.waitingAddress = []
+    }
+
+    // The entries of a waiting list that have not expired, merged with new ones (stamped now).
+    function waitingWith(waiting, fresh, same) {
+        var now = Date.now()
+        var out = (waiting || []).filter(function (w) { return now - w.at < root.waitTimeout })
+        for (var i = 0; i < (fresh || []).length; i++) {
+            var found = false
+            for (var j = 0; j < out.length && !found; j++)
+                found = same(out[j].entry, fresh[i])
+            if (!found)
+                out.push({ at: now, entry: fresh[i] })
+        }
+        return out
+    }
 
     function syncNow(allowDeletionsFrom, allowAddressFor) {
-        if (!enabled || !Store.loaded || Store.broken)
+        if (!enabled || !Store.loaded || Store.broken) {
+            clearWaiting()
             return
+        }
+        var names = waitingWith(root.waitingAllow, allowDeletionsFrom, sameDeletion)
+        var addresses = waitingWith(root.waitingAddress, allowAddressFor, sameAddress)
         if (runner.running || paused) {
+            root.waitingAllow = names
+            root.waitingAddress = addresses
             again.restart()
             return
         }
-        root.allow = allowDeletionsFrom || []
-        root.allowAddress = allowAddressFor || root.allowAddress
+        clearWaiting()
+        root.allow = names.map(function (w) { return w.entry })
+        root.allowAddress = addresses.map(function (w) { return w.entry })
         root.busy = true
         runner.running = true
     }
@@ -80,8 +118,11 @@ Singleton {
             return
         var ids = p.map(function (x) { return x.id })
         if (accept) {
-            syncNow(root.allow, ids)
+            // Exactly what was shown: the backend takes a change only while it still reads the same.
+            syncNow([], p.map(function (x) { return { id: x.id, key: x.key } }))
         } else {
+            // Keeping them withdraws any Accept still waiting for the same ones.
+            root.waitingAddress = root.waitingAddress.filter(function (w) { return ids.indexOf(w.entry.id) < 0 })
             Store.run("touch", { ids: ids.filter(function (i) { return i.indexOf("group:") !== 0 }) })
             Store.run("touch-groups", { names: ids.filter(function (i) { return i.indexOf("group:") === 0 }).map(function (i) { return i.slice(6) }) },
                       function () { notice("Kept the addresses here; they go back to " + p[0].system, false) })
@@ -95,8 +136,9 @@ Singleton {
         if (!p)
             return
         if (trashThem) {
-            syncNow([p.system])
+            syncNow([{ system: p.system, ids: p.ids }])
         } else {
+            root.waitingAllow = root.waitingAllow.filter(function (w) { return w.entry.system !== p.system })
             // Newer than the deletion: they sync back to the other system.
             Store.run("touch", { ids: p.ids }, function () {
                 notice("Kept " + p.ids.length + " connections; they go back to " + p.system, false)
@@ -113,6 +155,9 @@ Singleton {
         stdout: StdioCollector { id: syncOut; waitForEnd: true }
         onExited: function (exitCode) {
             root.busy = false
+            // Whatever this round was allowed ends with it (answer, error, no answer, deadline).
+            root.allow = []
+            root.allowAddress = []
             var result
             try {
                 // Defence in depth only: the collector has buffered it all by now. The real bound is
@@ -129,8 +174,6 @@ Singleton {
                 return
             }
             root.lastError = ""
-            root.allow = []
-            root.allowAddress = []
             root.systemName = result.system || root.systemName
             Store.read() // the merge is in connections.json already
             for (var i = 0; i < (result.purged || []).length; i++) {
@@ -166,7 +209,7 @@ Singleton {
             runner.running = false
         }
     }
-    Timer { id: again; interval: 3000; onTriggered: root.syncNow(root.allow, root.allowAddress) }
+    Timer { id: again; interval: 3000; onTriggered: root.syncNow() }
     Timer {
         interval: Math.max(1, root.interval) * 60000
         repeat: true
@@ -179,7 +222,7 @@ Singleton {
         function onLoadedChanged() { root.start() }
         // The first read failed (or the file was unreadable for a while) and now reads: what start()
         // does at load (purge the trash, the first round) was skipped, so it is done now.
-        function onBrokenChanged() { if (!Store.broken) root.start() }
+        function onBrokenChanged() { if (!Store.broken) root.start(); else root.clearWaiting() }
     }
     onPausedChanged: if (!paused && enabled) again.restart()
 
@@ -208,6 +251,7 @@ Singleton {
 
     // A new or changed folder syncs straight away, and is watched from then on.
     onFolderChanged: {
+        clearWaiting()
         if (enabled)
             again.restart()
         watcher.running = false
@@ -259,7 +303,7 @@ Singleton {
         browse("folder", "folder", "Sync folder for OMARemote", folder, "")
     }
     // Export… and Import…: the file chooser, in the folder used last; without one, the path typed.
-    readonly property string lastPath: Store.ui.exportPath || "~/omaremote-connections.json"
+    readonly property string lastPath: Store.ui.lastFolder || "~"
     function exportVia(typed) {
         if (noChooser && typed.trim() !== "")
             chosen("export", typed.trim())
@@ -294,7 +338,12 @@ Singleton {
             set("folder", path)
             return
         }
-        Store.setUi("exportPath", path)
+        // Only the folder is remembered (ui.lastFolder, passed to the chooser on argv): an import
+        // file is often named after a server, and the export's file name is offered by the chooser
+        // itself. ui.exportPath stays what the user typed in Settings.
+        var slash = path.lastIndexOf("/")
+        if (slash >= 0)
+            Store.setUi("lastFolder", slash === 0 ? "/" : path.slice(0, slash))
         if (purpose === "export")
             exportTo(path)
         else
