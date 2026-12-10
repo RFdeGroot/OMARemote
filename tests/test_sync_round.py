@@ -70,6 +70,10 @@ class SyncRound(unittest.TestCase):
         self.assertEqual(self.r["remembered"], [["lastFolder", "/home/user/files"], ["lastFolder", "/home/user/out"],
                                                 ["lastFolder", "/"]])
         self.assertNotIn("acme-server", json.dumps(self.r["argv"]))
+        # The folder to start in goes in the environment, nothing private on the command line.
+        self.assertNotIn("/home/user", json.dumps(self.r["argv"]))
+        self.assertNotIn("--current", self.r["argv"])
+        self.assertEqual(self.r["pickEnv"], {"OMAREMOTE_PICK_CURRENT": "/home/user/files"})
 
 
 if __name__ == "__main__":

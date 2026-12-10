@@ -46,6 +46,6 @@ like a broken one, and never written over. The trash keeps the newest 2000.
 | `quick` | 50 (the window keeps 10) |
 | deletions, deleted groups | 20,000 each, the newest (only of what this system knows: a deletion of an id or group never seen here is not kept, and needs no passing on, since every system reads every other's file) |
 
-The file itself is read through `omaremote-session read` (an ordinary file, at most 16 MiB, nested
+The file itself is read through `omaremote-session read` (an ordinary file, at most 6 MiB, nested
 at most 64 deep), never whole by the window. What a command the window reads whole prints is
-capped too (`ANSWER_LIMITS`, 4 KiB to 16 MiB by command).
+capped too (`ANSWER_LIMITS`, 4 KiB to 64 MiB by command; answers are UTF-8, counted in bytes; `read` 64 MiB: no write can make the connections' answer over `RESOLVED_MAX`, 48 MiB).

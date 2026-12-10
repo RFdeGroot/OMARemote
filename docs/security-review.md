@@ -225,6 +225,14 @@ an audit after two sync findings in a row found six more), and add the class her
   text; a `Label` defaults to StyledText. Set `PlainText` explicitly on every one that shows remote
   or stored text (names, errors, paths). tests/test_qml_palette.py checks `Text`, `Label`, `Heading`
   and `SelectableLabel` in ui/ and, where it exists, kde/qml.
+- **A regex guard on text uses `fullmatch` (or `\Z`), never `^...$` with `match`.** `$` also
+  matches before a trailing newline, so `ID_RE` let "c-ab\n" through into ids, aliases and
+  hosts (0.12.0 review). Every guard regex in bin/omaremote-session ends in `\Z`.
+- **What a front end reads is bounded together with the answer made from it.** The file the reader
+  accepts must give an answer within the answer limit: `read resolved` answers the file and the
+  resolved connections, so a store of 8 MiB made a 16 MiB answer and the window showed it broken; ASCII-escaping made it worse (3 to 12 bytes a character), so answers are UTF-8 counted in bytes, and what every row inherits (a group's settings, a credential set) is in the sum. The derived answer is bounded where the input is accepted: store_text sizes the `read resolved` answer of every file it writes and refuses over RESOLVED_MAX, and merge leaves out what would pass it, instead of bounding each field and hoping the product fits.
+  Unknown keys count toward an entry's size (ENTRY_MAX_BYTES), and the file toward STORE_FILE_MAX,
+  where the answer limit of `read` is derived from it (see the comment at STORE_FILE_MAX).
 
 ## Then
 

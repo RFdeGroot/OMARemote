@@ -310,7 +310,7 @@ Singleton {
     // ---------------------------------------------------------------- reading
 
     // What `omaremote-session read resolved` answered: {exists, data, connections, trash, quick,
-    // blank}; data is the file as stored, read bounded there (an ordinary file, 16 MiB, nesting, the
+    // blank}; data is the file as stored, read bounded there (an ordinary file, 6 MiB, 64 KiB an entry, nesting, the
     // counts in Limits.count), never whole here.
     function parse(text) {
         var answer = null

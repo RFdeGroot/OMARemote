@@ -849,13 +849,13 @@ class Bounds(Case):
         self.assertEqual(answer["dropped"], ["t0"])
         self.assertEqual(len(self.get()["trash"]), 2000)
 
-    def test_a_result_over_16_mib_is_refused(self):
-        data = start_file()  # a file just under 16 MiB (one `ui` value is bounded, the file's own are not)
-        data["ui"].update({"big%d" % i: "x" * 1_046_000 for i in range(16)})
+    def test_a_result_over_6_mib_is_refused(self):
+        data = start_file()  # a file just under 6 MiB (one `ui` value is bounded, the file's own are not)
+        data["ui"].update({"big%d" % i: "x" * 1_046_000 for i in range(6)})
         self.put(data)
-        self.assertLess(len(self.raw()), 16 << 20)
-        self.refused("set-ui", {"key": "k", "value": "x" * 60000}, "16 MiB")
-        self.assertLessEqual(len(self.raw()), 16 << 20)
+        self.assertLess(len(self.raw()), 6 << 20)
+        self.refused("set-ui", {"key": "k", "value": "x" * 60000}, "6 MiB")
+        self.assertLessEqual(len(self.raw()), 6 << 20)
 
     def test_ids_the_backend_makes(self):
         ids = set()

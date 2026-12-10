@@ -291,8 +291,9 @@ Singleton {
             return
         picker.purpose = purpose
         picker.fallback = current
-        picker.command = [Sessions.bin, "pick", mode, "--title", title, "--current", current || "~"]
-                         .concat(name ? ["--name", name] : [])
+        // The folder to start in goes in the environment, never on the command line.
+        picker.current = current || "~"
+        picker.command = [Sessions.bin, "pick", mode, "--title", title].concat(name ? ["--name", name] : [])
         picker.running = true
     }
 
@@ -367,6 +368,8 @@ Singleton {
         id: picker
         property string purpose: ""
         property string fallback: ""
+        property string current: "~"
+        environment: ({ OMAREMOTE_PICK_CURRENT: picker.current })
         stdout: StdioCollector { id: pickOut; waitForEnd: true }
         onExited: function (exitCode) {
             var result = {}

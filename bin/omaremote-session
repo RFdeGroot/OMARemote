@@ -481,7 +481,7 @@ def _with_aliases(new, *others):
 # Connection ids as OMARemote makes them ("c-" and base 36); others' ids look the same.
 # Never a leading "-": ids go on command lines (omaremote open <id>, qs ipc … open <id>), where one
 # would read as an option.
-ID_RE = re.compile(r"^(?!-)[A-Za-z0-9_-]{1,64}$")
+ID_RE = re.compile(r"^(?!-)[A-Za-z0-9_-]{1,64}\Z")
 
 # The most characters a field takes: the same numbers as the UI's (ui/js/Limits.js; the test keeps
 # them equal), for what arrives by import and sync rather than through a field. Where they come
@@ -494,6 +494,41 @@ FIELD_LIMITS = {"name": "name", "group": "name", "host": "host", "gateway": "hos
                 "gatewayDomain": "domain", "kdc": "hostList", "sshArgs": "args", "extraArgs": "args",
                 "sshKey": "path", "hotkey": "shortcut", "width": "size", "height": "size",
                 "gliffOutput": "standard", "gliffServer": "path"}
+
+
+# One connection or group, with every key it holds (unknown ones too), at most this much JSON; and
+# connections.json at most STORE_FILE_MAX.
+ENTRY_MAX_BYTES = 64 << 10
+STORE_FILE_MAX = 6 << 20
+# A group's settings: the largest the editor accepts (every field at its LIMITS length, six bytes a
+# UTF-16 unit when JSON escapes it, the keys, and a margin), so that anything typed saves and syncs.
+GROUP_SETTINGS_MAX_BYTES = 6 * sum(LIMITS[FIELD_LIMITS[k]] for k in SETTING_KEYS if k in FIELD_LIMITS) \
+    + 64 * len(SETTING_KEYS) + 4096
+# What `read resolved` answers (the file as `data`, and the connections resolved again, each with what
+# it inherits from its group and credential set) is bounded where the input is accepted, not by what
+# the fields could add up to: no file OMARemote writes (an op, sync, import: store_text) gives an
+# answer over RESOLVED_MAX, and a merge leaves out what would take it past that. ANSWER_LIMITS["read"]
+# is that and a margin; a file made by hand over it is read as an error.
+RESOLVED_MAX = 48 << 20
+
+
+def entry_bytes(entry):
+    """The size of an entry (a connection, a group) as JSON, whatever keys it holds."""
+    try:
+        return len(json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace"))
+    except (TypeError, ValueError, RecursionError):
+        return ENTRY_MAX_BYTES + 1
+
+
+def resolved_answer_size(shaped):
+    """The bytes `read resolved` answers for this data (store_shape'd), as it is serialized: the data and
+    the resolved connections. (The last-connected stamps are numbers a row has already.)"""
+    answer = dict({"exists": True, "data": shaped}, **store_resolved(shaped, {}))
+    return len(json.dumps(answer, ensure_ascii=False).encode("utf-8", "replace"))
+
+
+def too_big(entry):
+    return entry_bytes(entry) > ENTRY_MAX_BYTES
 
 
 def too_long(fields):
@@ -634,13 +669,15 @@ def _entries(allowed):
     return [a for a in allowed if isinstance(a, dict)] if isinstance(allowed, (list, tuple)) else []
 
 
-def merge(local, incoming, now=None, allow_deletions=(), allow_address=()):
+def merge(local, incoming, now=None, allow_deletions=(), allow_address=(), credentials=None):
     """Merges other systems' files into connections.json's data. Returns (data, report).
 
     allow_deletions names systems whose mass deletion the user confirmed; allow_address the
     changes the user accepted, each {"id": connection id or "group:<name>", "key": the key of the
     pendingAddress entry they saw}, or "*" for all (a file the user imported by hand). allow_deletions
-    holds {"system": ..., "ids": [...]}: the deletions the user saw, and no others."""
+    holds {"system": ..., "ids": [...]}: the deletions the user saw, and no others. credentials: the
+    store's credential sets (not part of a merge, but what rows inherit: they count toward the size
+    `read resolved` would answer)."""
     now = now if now is not None else now_ms()
     data = json.loads(json.dumps(local))
     conns = data.setdefault("connections", [])
@@ -677,12 +714,37 @@ def merge(local, incoming, now=None, allow_deletions=(), allow_address=()):
         if conn.get("group"):
             names.add(conn["group"])
 
+    # What connections.json may still grow by (its pretty-printed size, with some room): what a
+    # file brings in beyond that is left out, never written (the write would be refused whole).
+    left = [int(STORE_FILE_MAX * 0.9) - len(json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8", "replace"))]
+    # ... and what `read resolved` may still grow by: every connection repeats what it inherits.
+    try:
+        left_shown = [int(RESOLVED_MAX * 0.9) - resolved_answer_size(dict(data, credentials=list(credentials or [])))]
+    except (ValueError, TypeError, KeyError, AttributeError):
+        left_shown = [int(RESOLVED_MAX * 0.9)]
+
+    def shown_size(conn):
+        """The bytes one connection adds to the answer: its row, resolved against the groups as they are now."""
+        try:
+            row = store_resolve(conn, {"groups": groups, "credentials": list(credentials or [])}, {})
+            return len(json.dumps(row, ensure_ascii=False).encode("utf-8", "replace")) + 2
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            return 0
+
     def room(conn, system, adding=True):
         """Whether one more connection here (adding; else one changed), and its group when new,
-        stays within STORE_MAX_*; what does not fit is left out, said once per file."""
+        stays within STORE_MAX_* and the file's size; what does not fit is left out, said once per file."""
+        size = entry_bytes(conn) * 3 // 2 + 64  # indented in the file
         why = f"more than {STORE_MAX_CONNECTIONS} connections" if adding and len(conns) >= STORE_MAX_CONNECTIONS \
             else f"more than {STORE_MAX_GROUPS} groups" \
-            if conn.get("group") and conn["group"] not in names and len(names) >= STORE_MAX_GROUPS else ""
+            if conn.get("group") and conn["group"] not in names and len(names) >= STORE_MAX_GROUPS else \
+            f"more than {STORE_FILE_MAX / (1 << 20):g} MiB" if size > left[0] else ""
+        shown = 0 if why else shown_size(conn)
+        if not why and shown > left_shown[0]:
+            why = f"more than {RESOLVED_MAX >> 20} MiB to show (the settings a group gives each connection count for each)"
+        if not why:
+            left[0] -= size
+            left_shown[0] -= shown
         if why and system not in full:
             full.add(system)
             report["errors"].append(f"{system}: not everything taken in: OMARemote holds no {why}")
@@ -771,10 +833,18 @@ def merge(local, incoming, now=None, allow_deletions=(), allow_address=()):
             if _future(g.get("modified", 0), now):
                 report["errors"].append(f"{system}: skipped group {plain(str(name))[:40]!r}: dated in the future")
                 continue
+            if too_big(g):
+                report["errors"].append(f"{system}: skipped group {plain(str(name))[:40]!r}: larger than "
+                                        f"{ENTRY_MAX_BYTES >> 10} KiB")
+                continue
             over = too_long({"name": name, **(g.get("settings") or {})})
             if over:
                 report["errors"].append(f"{system}: skipped group {plain(str(name))[:40]!r}: its {over[0]} is "
                                         f"longer than {over[1]} characters")
+                continue
+            if entry_bytes(g.get("settings")) > GROUP_SETTINGS_MAX_BYTES:
+                report["errors"].append(f"{system}: skipped group {plain(str(name))[:40]!r}: its settings are "
+                                        f"larger than {GROUP_SETTINGS_MAX_BYTES >> 10} KiB")
                 continue
             mine = groups.get(name)
             if mine is not None and g.get("modified", 0) <= mine.get("modified", 0):
@@ -801,6 +871,14 @@ def merge(local, incoming, now=None, allow_deletions=(), allow_address=()):
             kept = {k: v for k, v in (mine.get("settings") or {}).items() if k in GROUP_LOCAL_SETTINGS}
             mine["settings"] = dict({k: v for k, v in (g.get("settings") or {}).items()
                                      if k not in GROUP_LOCAL_SETTINGS}, **kept)
+            # Every connection of the group repeats its settings in what the window reads.
+            grown = (entry_bytes(mine["settings"]) - entry_bytes((groups.get(name) or {}).get("settings") or {})) \
+                * len(members(name))
+            if grown > left_shown[0]:
+                report["errors"].append(f"{system}: skipped group {plain(str(name))[:40]!r}: its settings, repeated "
+                                        f"for each connection in it, would be too large to show")
+                continue
+            left_shown[0] -= max(grown, 0)
             mine["modified"] = g.get("modified", 0)
             mine.setdefault("credential", "")
             groups[name] = mine
@@ -846,11 +924,15 @@ def merge(local, incoming, now=None, allow_deletions=(), allow_address=()):
             elif _future(ic.get("modified", 0), now):
                 report["errors"].append(f"{system}: skipped connection {plain(str(ic.get('name') or ic['host']))[:40]!r}: "
                                         "dated in the future")
+            elif too_big(ic):
+                report["errors"].append(f"{system}: skipped connection {plain(str(ic.get('name') or ic['host']))[:40]!r}: "
+                                        f"larger than {ENTRY_MAX_BYTES >> 10} KiB")
             else:
                 kept.append(ic)
         listed = kept
         # Ids and hosts end up in commands and settings: a file that bends them is not taken in.
         odd = [ic for ic in listed if not ID_RE.match(str(ic["id"])) or not HOST_RE.match(ic["host"].strip())
+               or CONTROL_RE.search(ic["host"])
                or any(not ID_RE.match(str(a)) for a in ic.get("aliases") or [])]
         if odd:
             report["errors"].append(f"{system}: skipped {len(odd)} connection(s) with an invalid id or host")
@@ -1112,7 +1194,7 @@ def read_bounded(path, follow=True, limit=SYNC_MAX_BYTES):
             raise ValueError("not an ordinary file")
         raw = f.read(limit + 1)
     if len(raw) > limit:
-        raise ValueError(f"larger than {limit >> 20} MiB")
+        raise ValueError(f"larger than {limit / (1 << 20):g} MiB")
     return raw
 
 
@@ -1279,7 +1361,7 @@ def sync_folder(path=CONNECTIONS, now=None, allow_deletions=(), allow_address=()
         data = {k: full.get(k) for k in SYNC_KEYS if full.get(k) is not None}
         before = {k: _clone(v) for k, v in data.items()}
         purged = purge_trash(data, when)
-        merged, report = merge(data, incoming, when, allow_deletions, allow_address)
+        merged, report = merge(data, incoming, when, allow_deletions, allow_address, full.get("credentials"))
         purged += purge_trash(merged, when)  # what this round moved to the trash, within STORE_MAX_TRASH
         report["errors"] = errors + report["errors"]
         changed = False
@@ -1294,11 +1376,22 @@ def sync_folder(path=CONNECTIONS, now=None, allow_deletions=(), allow_address=()
     return dict(done, system=system, folder=folder)
 
 
-def answer_json(result):
-    """A command's result as the line the window reads whole: never more than ANSWER_MAX_BYTES."""
-    text = json.dumps(result)
-    if len(text) > ANSWER_MAX_BYTES:  # ASCII (ensure_ascii): characters are bytes
-        raise ValueError(f"the answer takes more than {ANSWER_MAX_BYTES >> 20} MiB")
+def answer_json(result, limit=None):
+    """A command's result as the line the window reads whole, UTF-8 (counted in bytes: never more than
+    ANSWER_MAX_BYTES, or limit for a command with another one). Not ASCII-escaped, which made every
+    non-ASCII character 3 to 12 bytes: what JSON itself requires is still escaped (quotes, backslashes,
+    control characters), and so are U+2028, U+2029 and U+0085 (a JavaScript or line-based reader may split on
+    them). A lone surrogate has no UTF-8: such an answer is escaped as ASCII instead."""
+    limit = limit or ANSWER_MAX_BYTES
+    text = json.dumps(result, ensure_ascii=False).replace("\u2028", "\\u2028").replace("\u2029", "\\u2029").replace("\x85", "\\u0085")
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        text = json.dumps(result)
+        size = len(text)
+    if size > limit:
+        raise ValueError(f"the answer takes more than {limit >> 20 if limit >= 1 << 20 else limit} "
+                         f"{'MiB' if limit >= 1 << 20 else 'bytes'}")
     return text
 
 
@@ -1446,7 +1539,7 @@ def read_store(what, path=CONNECTIONS, last_path=LAST_CONNECTED):
     store_private(path)
     exists = os.path.lexists(path)
     try:
-        raw = read_bounded(path)
+        raw = read_bounded(path, limit=STORE_FILE_MAX)
     except FileNotFoundError:
         raw = None
     try:
@@ -1484,7 +1577,7 @@ def read_store(what, path=CONNECTIONS, last_path=LAST_CONNECTED):
 # all of it, so more is never printed. A JSON command answers {"error"} instead, a plain one
 # (ANSWER_PLAIN) nothing; both exit ANSWER_TOO_LARGE. Commands not named here stream, or nothing reads them whole.
 ANSWER_LIMITS = dict.fromkeys(("sync", "import", "import-scan", "import-foreign", "export"), ANSWER_MAX_BYTES)
-ANSWER_LIMITS.update({"read": ANSWER_MAX_BYTES, "store": 1 << 20, "list": 4 << 20, "hotkeys": 4 << 20, "hypr-hotkeys": 1 << 20,
+ANSWER_LIMITS.update({"read": RESOLVED_MAX + (16 << 20), "store": 1 << 20, "list": 4 << 20, "hotkeys": 4 << 20, "hypr-hotkeys": 1 << 20,
                       "ssh-keys": 1 << 20, "self": 1 << 20, "mounts": 1 << 20, "import-sources": 1 << 20,
                       "ssh-config": 1 << 20, "pick": 1 << 20, "browse": 64 << 10, "unmount": 64 << 10,
                       "restart-gvfs": 64 << 10, "paths": 64 << 10, "update-check": 64 << 10,
@@ -1601,7 +1694,8 @@ def import_file(file_path, path=CONNECTIONS, now=None):
     def edit(full, stamp):
         data = {k: full.get(k) for k in SYNC_KEYS if full.get(k) is not None}
         # A file the user picked by hand: its addresses are what they asked for.
-        merged, report = merge(data, [incoming], now if now is not None else stamp, allow_address="*")
+        merged, report = merge(data, [incoming], now if now is not None else stamp, allow_address="*",
+                               credentials=full.get("credentials"))
         for k in SYNC_KEYS:
             if k in merged:
                 full[k] = merged[k]
@@ -2017,6 +2111,9 @@ def _check_fields(fields, what, connection):
     over = too_long(fields)
     if over:
         raise StoreRefused(f"{what}: {over[0]} is longer than {over[1]}")
+    for key in ("host", "gateway", "kdc"):  # a line break in an address: no address (stripped away, it passed HOST_RE)
+        if isinstance(fields.get(key), str) and CONTROL_RE.search(fields[key]):
+            raise StoreRefused(f"{what}: {key} holds a line break or another control character")
     port = fields.get("port")
     if js_truthy(port) and isinstance(port, (int, str)) and not 0 < js_number(port) <= 65535:
         raise StoreRefused(f"{what}: port is not 1 to 65535")
@@ -2362,7 +2459,8 @@ def store_move_to_group(data, args, now):
         moved.append(c)
     answer = {"moved": [c["id"] for c in moved]}
     if len(moved) == 1:
-        answer["only"] = {k: moved[0].get(k) for k in ("name", "host", "credential") if k in moved[0]}
+        answer["only"] = {k: _cut(moved[0].get(k), LIMITS["host" if k == "host" else "standard" if k == "credential" else "name"])
+                          for k in ("name", "host", "credential") if k in moved[0]}
     return answer, bool(moved)
 
 
@@ -2542,7 +2640,8 @@ def store_locked(path, wait=None):
     folder = os.path.dirname(path) or "."
     os.makedirs(folder, mode=0o700, exist_ok=True)
     try:
-        if os.stat(folder).st_uid == os.getuid():
+        st = os.lstat(folder)  # never through a link: its target keeps its own mode
+        if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and st.st_mode & 0o077:
             os.chmod(folder, 0o700)  # only the user reads user names, hosts and domains
     except OSError:
         pass
@@ -2585,14 +2684,30 @@ def store_text(data):
         raw = (json.dumps(out, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
     except (UnicodeEncodeError, ValueError, RecursionError):
         raise StoreRefused("the result is not text") from None
-    if len(raw) > SYNC_MAX_BYTES:
-        raise StoreRefused(f"the file would be larger than {SYNC_MAX_BYTES >> 20} MiB")
+    if len(raw) > STORE_FILE_MAX:
+        raise StoreRefused(f"the file would be larger than {STORE_FILE_MAX / (1 << 20):g} MiB")
+    for what, entries in (("connection", data.get("connections")), ("quick connection", data.get("quick")),
+                          ("connection in the trash", [(t or {}).get("connection") if isinstance(t, dict) else t
+                                                       for t in data.get("trash") or []]),
+                          ("group", list((data.get("groups") or {}).values())),
+                          ("credential set", data.get("credentials"))):
+        if any(too_big(e) for e in entries or []):
+            raise StoreRefused(f"a {what} would be larger than {ENTRY_MAX_BYTES >> 10} KiB")
+    if any(entry_bytes((g or {}).get("settings") if isinstance(g, dict) else None) > GROUP_SETTINGS_MAX_BYTES
+           for g in (data.get("groups") or {}).values()):
+        raise StoreRefused(f"a group's settings would be larger than {GROUP_SETTINGS_MAX_BYTES >> 10} KiB")
     # What is written must read: through the reader's own checks, as `read connections` applies them
     # (values nest deeper in the file than in the arguments, so a value that went in can be too deep).
     try:
-        store_counts(store_shape(parse_json(raw)))
+        shaped = store_shape(parse_json(raw))
+        store_counts(shaped)
+        shown = resolved_answer_size(shaped)
     except (ValueError, TypeError, KeyError, AttributeError) as e:
         raise StoreRefused(f"the result would not read back ({e})") from None
+    if shown > RESOLVED_MAX:
+        raise StoreRefused(f"the connections would be too large to show ({shown >> 20} MiB of the "
+                           f"{RESOLVED_MAX >> 20} MiB the window reads): a group's settings are repeated "
+                           "for every connection in it")
     return raw
 
 
@@ -2601,7 +2716,7 @@ def store_sweep(path):
     them, regular files of this user's, older than STORE_TMP_STALE): removed, under the lock."""
     real = os.path.realpath(path)
     folder, base = os.path.split(real)
-    mine = re.compile(r"^\." + re.escape(base) + r"\.[A-Za-z0-9_]{8}\.tmp$")
+    mine = re.compile(r"^\." + re.escape(base) + r"\.[A-Za-z0-9_]{8}\.tmp\Z")
     try:
         names = os.listdir(folder or ".")
     except OSError:
@@ -2654,6 +2769,11 @@ def store_write(path, raw):
             os.close(dfd)
     except OSError:
         pass
+
+
+def _cut(value, limit):
+    """A stored field as an answer holds it: text over its limit (a file edited by hand) is cut."""
+    return value[:limit] if isinstance(value, str) else value
 
 
 def _short(text):
@@ -2743,7 +2863,12 @@ def store_command(op, stdin=None):
         answer = {"ok": False, "error": str(e)}
     except ValueError as e:
         answer = {"ok": False, "error": f"the arguments are not JSON: {e}"}
-    print(json.dumps(answer))
+    try:
+        text = answer_json(answer, ANSWER_LIMITS["store"])
+    except ValueError as e:
+        answer = {"ok": False, "error": _short(str(e))}
+        text = json.dumps(answer)
+    print(text)
     return 0 if answer["ok"] else 1
 
 
@@ -2879,7 +3004,7 @@ def compare_versions(a, b):
 def newest_release(releases, arch):
     """(version, package url) of the newest published release with a package for arch, or (None, None).
     GitHub lists releases newest first; drafts and releases without this machine's package are skipped."""
-    pattern = re.compile(r"^omaremote-\d[^/]*-%s\.pkg\.tar\.zst$" % re.escape(arch))
+    pattern = re.compile(r"^omaremote-\d[^/]*-%s\.pkg\.tar\.zst\Z" % re.escape(arch))
     for release in releases or []:
         if release.get("draft"):
             continue
@@ -4001,7 +4126,7 @@ def resolve_scale(setting, auto_scale):
 # alias. Nothing else: the clients read their settings one per line, and a host or gateway arrives
 # from other systems through sync, so a line break or a comma in one would be read as settings of
 # its own (FreeRDP's /drive: sharing the whole disk, for one).
-HOST_RE = re.compile(r"^(?!-)[A-Za-z0-9._%:@\[\]-]{1,253}$")
+HOST_RE = re.compile(r"^(?!-)[A-Za-z0-9._%:@\[\]-]{1,253}\Z")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -4347,7 +4472,7 @@ def terminal_progress(terminal=None):
 
 # Terminals that draw ligatures (Ghostty and Kitty shape text; Alacritty and foot do not).
 NO_LIGATURES = ("alacritty", "foot")
-FEATURE_RE = re.compile(r"^([+-]?)([A-Za-z0-9]{4})(?:=(\d{1,5})|\s+(on|off))?$")
+FEATURE_RE = re.compile(r"^([+-]?)([A-Za-z0-9]{4})(?:=(\d{1,5})|\s+(on|off))?\Z")
 
 
 def terminal_ligatures(terminal=None):
@@ -5085,7 +5210,7 @@ def _clean(value):
 def _split_address(value, protocol):
     """host and port from host, host:port or [v6]:port; port None when not given."""
     value = _clean(value)
-    m = re.match(r"^\[([^\]]+)\](?::(\d+))?$", value) or re.match(r"^([^:]*)(?::(\d+))?$", value)
+    m = re.match(r"^\[([^\]]+)\](?::(\d+))?\Z", value) or re.match(r"^([^:]*)(?::(\d+))?\Z", value)
     if not m:
         return value, None  # a bare IPv6 address
     host, port = m.group(1), m.group(2)
@@ -5463,13 +5588,26 @@ def scan_foreign(sources, path=CONNECTIONS, ssh_dir=SSH_DIR):
     twice      listed earlier in this import already
     invalid    cannot be taken in (reason says why)
     Returns {"entries": [...], "errors": [...]}; an entry's ref picks it for apply."""
-    raw = load_raw(path)
+    return _scan_judge(_scan_read(sources, ssh_dir), load_raw(path), ssh_dir)
+
+
+def _scan_read(sources, ssh_dir):
+    """The slow part of a scan: what the sources hold (~/.ssh/config, Remmina, 1Remote files). It
+    reads no store and needs no lock."""
+    found, errors = _foreign_entries(sources, ssh_dir)
     # An SSH connection here whose host is an alias in ~/.ssh/config is also the server it names.
     try:
         aliases = {c["host"].lower(): also for c, _n, also in parse_ssh_config(os.path.join(ssh_dir, "config"), ssh_dir)
                    if also}
     except (OSError, ValueError):
         aliases = {}
+    return found, errors, aliases
+
+
+def _scan_judge(read, raw, ssh_dir):
+    """What each scanned connection is against `raw` (connections.json's data), see scan_foreign."""
+    found, errors, aliases = read
+    errors = list(errors)
 
     def keys_of(conns):
         out = set()
@@ -5482,9 +5620,9 @@ def scan_foreign(sources, path=CONNECTIONS, ssh_dir=SSH_DIR):
         return out
     here = keys_of(raw.get("connections") or [])
     binned = keys_of(t.get("connection") for t in raw.get("trash") or [] if isinstance(t, dict))
-    found, errors = _foreign_entries(sources, ssh_dir)
     entries, listed = [], set()
     for conn, notes, also, source in found:
+        conn = dict(conn)
         conn["group"] = conn.get("group") or IMPORT_GROUP
         key = connection_key(conn)
         keys = {key} | ({also} if also else set())
@@ -5511,13 +5649,14 @@ def scan_foreign(sources, path=CONNECTIONS, ssh_dir=SSH_DIR):
 def import_foreign(sources, picked=None, path=CONNECTIONS, ssh_dir=SSH_DIR, now=None):
     """Adds the scanned connections whose ref is in picked (None: every new one), checked again
     against what is here now, and writes them into connections.json (under the store's lock, the
-    scan inside it: what is new is judged against the file being changed). Returns {"data",
-    "report"} like import_file."""
+    scan before it, as sync reads the folder: a slow read must not hold the store; what is new is
+    judged inside it, against the file being changed). Returns {"data", "report"} like import_file."""
     done = {}
+    read = _scan_read(sources, ssh_dir)  # no lock held
 
     def edit(full, stamp):
         when = now if now is not None else stamp
-        scan = scan_foreign(sources, path, ssh_dir)
+        scan = _scan_judge(read, full, ssh_dir)
         data = {k: full.get(k) for k in SYNC_KEYS if full.get(k) is not None}
         conns = data.setdefault("connections", [])
         report = {"added": [], "updated": [], "restored": [], "trashed": [], "pendingDeletions": [],
@@ -6432,7 +6571,9 @@ def main(argv):
     if cmd == "pick" and rest and rest[0] in ("folder", "open", "save", "key", "import", "1remote"):
         opt = lambda flag: rest[rest.index(flag) + 1] if flag in rest[1:-1] else ""
         try:
-            paths = pick(rest[0], opt("--title"), opt("--current"), opt("--name"))
+            # The folder to start in comes in the environment (it can be a private path); --current is
+            # the older form, which a command line shows to other accounts.
+            paths = pick(rest[0], opt("--title"), os.environ.get("OMAREMOTE_PICK_CURRENT") or opt("--current"), opt("--name"))
             print(json.dumps({"path": paths[0] if paths else "", "paths": paths}))
         except Exception as e:  # no portal, no D-Bus, no python-gobject: the field still takes a typed path
             print(json.dumps({"error": f"no file chooser: {e}"}))
@@ -6464,7 +6605,7 @@ def main(argv):
                           or len(rest) == 2 and rest[0] == "log"):
         limit_memory()
         try:
-            print(answer_json(read_log(rest[1]) if rest[0] == "log" else read_store(rest[0])))
+            print(answer_json(read_log(rest[1]) if rest[0] == "log" else read_store(rest[0]), ANSWER_LIMITS["read"]))
         except OSError as e:
             print(json.dumps({"error": str(e), "broken": False}))
             return 1
@@ -6580,4 +6721,8 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    # Answers are UTF-8 whatever the locale says (the window reads them as UTF-8).
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     sys.exit(run_bounded(sys.argv))

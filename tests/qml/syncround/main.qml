@@ -105,8 +105,10 @@ Item {
             Sync.chosen("export", "/home/user/out/mine.json")
             Sync.chosen("import", "/top.json", ["/top.json"])
             r.remembered = Store.uiSet
+            Store.ui = { sync: { folder: "/sync", interval: 0 }, lastFolder: "/home/user/files" }
             Sync.browse("import", "import", "Import", Sync.lastPath, "")
             r.argv = last("pick").command
+            r.pickEnv = last("pick").env
         } catch (e) {
             r.error = String(e)
         }
