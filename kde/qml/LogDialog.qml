@@ -4,6 +4,7 @@ import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import DeskHatch
 import "js/Format.js" as Format
+import "js/Plain.js" as Plain
 
 // A session's log (`omaremote-session read log`: the end of its own file), compacted into lines
 // like Omarchy's log view, with warnings and errors alone as an option.
@@ -15,7 +16,7 @@ Kirigami.Dialog {
     property bool problemsOnly: false
     readonly property var lines: Format.logLines(raw, problemsOnly)
 
-    title: session ? qsTr("Log of %1 · %2").arg(session.name).arg(Format.clock(session.started)) : qsTr("Log")
+    title: session ? Plain.plain(qsTr("Log of %1 · %2").arg(session.name).arg(Format.clock(session.started))) : qsTr("Log")
     standardButtons: Kirigami.Dialog.Close
     padding: Kirigami.Units.smallSpacing
     preferredWidth: Kirigami.Units.gridUnit * 50

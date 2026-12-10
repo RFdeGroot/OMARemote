@@ -15,9 +15,14 @@ finish-args:
   - --device=dri
   # RDP sound and microphone (FreeRDP's PulseAudio backend; PipeWire serves it)
   - --socket=pulseaudio
-  # ssh, Gliff and SFTP: the user's agent, ~/.ssh/config and known_hosts (written on first contact)
+  # ssh, Gliff and SFTP: the user's agent, ~/.ssh/config and keys, read only (a sandboxed program must
+  # not be able to plant a config, an authorized_keys or a key); known_hosts alone is writable, for the
+  # host keys ssh learns on first contact. Not granted: ~/.ssh/omaremote.conf (`ssh-config`, which
+  # DeskHatch does not offer). A known_hosts that does not exist yet is not bound: ssh then cannot
+  # save the key (create it once: `touch ~/.ssh/known_hosts`).
   - --socket=ssh-auth
-  - --filesystem=~/.ssh
+  - --filesystem=~/.ssh:ro
+  - --filesystem=~/.ssh/known_hosts
   # Passwords: secret-tool talks to the Secret Service (KWallet, GNOME Keyring)
   - --talk-name=org.freedesktop.secrets
   - --talk-name=org.freedesktop.Notifications

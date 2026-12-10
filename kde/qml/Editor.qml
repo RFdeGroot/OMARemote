@@ -6,6 +6,7 @@ import org.kde.kirigami as Kirigami
 import DeskHatch
 import "js/Format.js" as Format
 import "js/Limits.js" as Limits
+import "js/Plain.js" as Plain
 
 // Create or edit one connection, in its own window as KDE apps edit things (Konsole's profiles).
 // Sections, fields and wording as the Omarchy front end's editor (ui/Editor.qml); what only
@@ -30,6 +31,9 @@ Window {
     property string gatewayPassword: ""
     property bool gatewayPasswordTouched: false
     property var sshKeys: []
+    // The quick connection being kept as an ordinary one ("" for none): saving is then one edit
+    // (`save-quick`) that makes the connection and drops the quick one.
+    property string quickId: ""
 
     // The saved connection's id, once it is on disk and shown.
     signal saved(string id)
@@ -48,8 +52,9 @@ Window {
     readonly property var groupInfo: { Store.groupSettings; Store.credentials; return Store.group(d.group) }
 
     // c: a resolved connection to edit (a copy is made), or null for a new one in `group`.
-    function open(c, group) {
+    function open(c, group, quick) {
         serial++
+        quickId = quick || ""
         loading = true
         d = c ? JSON.parse(JSON.stringify(c)) : Store.blankIn(group || "")
         if (!d.credential)
@@ -177,7 +182,7 @@ Window {
         Backend.call(["pick", "key", "--title", qsTr("Choose an SSH key"), "--current", d.sshKey || "~/.ssh"], undefined, function (answer) {
             if (root.visible && answer && answer.path)
                 root.set("sshKey", answer.path)
-        })
+        }, undefined, { deadline: 0 }) // the chooser stays open as long as the user takes
     }
 
     // Why the connection cannot be saved yet: the text, "" when it can.
@@ -202,6 +207,7 @@ Window {
     function save() {
         if (saving)
             return
+        changeGroup(groupBox.editText.trim()) // a group typed and not confirmed yet
         const c = Object.assign({}, d)
         c.host = String(c.host || "").trim()
         c.name = String(c.name || "").trim() || c.host
@@ -278,8 +284,12 @@ Window {
         }
 
         const saveConnection = function () {
-            Store.run("upsert", { connection: c }, function (answer) {
+            const keep = root.quickId
+            Store.run(keep !== "" ? "save-quick" : "upsert", keep !== "" ? { id: keep, connection: c } : { connection: c }, function (answer) {
                 const id = answer.id || c.id || ""
+                // The quick one is gone: a retry updates the connection made from it.
+                if (mine === root.serial && root.quickId === keep)
+                    root.quickId = ""
                 // It is on disk now: a retry updates it instead of making another.
                 if (mine === root.serial && !c.id)
                     root.set("id", id)
@@ -329,6 +339,13 @@ Window {
     }
 
     onClosing: serial++
+    // A typed password does not outlive the editor, saved or not.
+    onVisibleChanged: if (!visible) {
+        password = ""
+        passwordTouched = false
+        gatewayPassword = ""
+        gatewayPasswordTouched = false
+    }
 
     modality: Qt.WindowModal
     title: isNew ? qsTr("New Connection") : qsTr("Edit Connection — %1").arg(d.name || d.host || "")
@@ -359,6 +376,7 @@ Window {
         }
         QQC2.Label {
             visible: field.help !== ""
+            textFormat: Text.PlainText
             text: field.help
             font: Kirigami.Theme.smallFont
             opacity: 0.7
@@ -375,7 +393,7 @@ Window {
                 Layout.fillWidth: true
                 visible: root.error !== ""
                 type: Kirigami.MessageType.Error
-                text: root.error
+                text: Plain.plain(root.error)
                 showCloseButton: true
                 onVisibleChanged: if (!visible) root.error = ""
             }
@@ -432,7 +450,17 @@ Window {
                             editable: true
                             Layout.preferredWidth: Kirigami.Units.gridUnit * 14
                             model: Store.groups
-                            onEditTextChanged: root.changeGroup(editText.trim())
+                            // Names from other systems: shown as they are, never as rich text.
+                            delegate: QQC2.ItemDelegate {
+                                required property var modelData
+                                required property int index
+                                width: groupBox.width
+                                highlighted: groupBox.highlightedIndex === index
+                                contentItem: QQC2.Label { text: modelData; textFormat: Text.PlainText; elide: Text.ElideRight }
+                            }
+                            // The credential follows the group once it is chosen, not on every key.
+                            onActivated: root.changeGroup(currentText.trim())
+                            onAccepted: root.changeGroup(editText.trim())
                         }
                     }
 
@@ -522,6 +550,7 @@ Window {
                         wrapMode: Text.Wrap
                         Layout.maximumWidth: Kirigami.Units.gridUnit * 22
                         opacity: 0.7
+                        textFormat: Text.PlainText
                         text: {
                             // The set this connection signs in with: its own, or its group's.
                             const setId = root.d.credential === "inherit" ? root.groupInfo.credential : root.d.credential

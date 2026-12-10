@@ -5,6 +5,7 @@ import QtQuick.Controls as QQC2
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import DeskHatch
+import "js/Plain.js" as Plain
 
 // The places panel (as Dolphin's): library, groups and credential sets. `filter` is what is shown
 // (Main owns it); a click says `chosen`. Filters: "all", "favourites", "recent", "active", "trash",
@@ -15,6 +16,11 @@ QQC2.Control {
     property string filter: "all"
     signal chosen(string f)
     // The editors live in the window; the sidebar asks for them.
+    // A connection being dragged (see ConnectionList) and the group it is in: the groups take it.
+    property bool dragging: false
+    property string dragGroup: ""
+    // "" is no group, "\n" a new one.
+    signal droppedOnGroup(string name)
     signal newGroupRequested()
     signal groupEditRequested(string name, bool rename)
     signal newCredentialRequested()
@@ -53,13 +59,23 @@ QQC2.Control {
         property bool configured: false
         // A row that does something (makes a new group) instead of choosing a filter.
         property bool isAction: false
+        // Takes a dragged connection: lit while one hovers over it. Its drop says what group it is.
+        property bool dropTarget: false
+        property string dropName: ""
         // A group or credential set that can be edited: a configure button and a context menu.
         property bool editable: false
         signal invoked()
         signal configure()
         signal contextMenu()
         width: parent ? parent.width : 0
-        highlighted: root.filter === target
+        highlighted: root.filter === target || drop.containsDrag
+        DropArea {
+            id: drop
+            anchors.fill: parent
+            enabled: place.dropTarget
+            keys: ["connection"]
+            onDropped: root.droppedOnGroup(place.dropName)
+        }
         onClicked: isAction ? invoked() : root.chosen(target)
         TapHandler {
             acceptedButtons: Qt.RightButton
@@ -74,6 +90,7 @@ QQC2.Control {
                 Layout.preferredHeight: Kirigami.Units.iconSizes.small
             }
             QQC2.Label {
+                textFormat: Text.PlainText
                 text: place.text
                 elide: Text.ElideRight
                 Layout.fillWidth: true
@@ -92,6 +109,7 @@ QQC2.Control {
             }
             QQC2.Label {
                 visible: place.count >= 0
+                textFormat: Text.PlainText
                 text: place.count
                 opacity: 0.6
             }
@@ -141,6 +159,8 @@ QQC2.Control {
                     Layout.fillWidth: true
                     target: "group:" + modelData; text: modelData; icon.name: "folder"
                     editable: true
+                    dropTarget: root.dragging && root.dragGroup !== modelData
+                    dropName: modelData
                     onConfigure: root.groupEditRequested(modelData, false)
                     onContextMenu: { groupMenu.name = modelData; groupMenu.popup() }
                     configured: { const g = Store.groupSettings[modelData]; return !!g && (!!g.credential || Object.keys(g.settings || {}).length > 0) }
@@ -150,12 +170,17 @@ QQC2.Control {
             Place {
                 Layout.fillWidth: true
                 isAction: true
-                target: "new-group"; text: qsTr("New Group"); icon.name: "list-add"
+                target: "new-group"; text: root.dragging ? qsTr("Into a New Group…") : qsTr("New Group"); icon.name: "list-add"
+                dropTarget: root.dragging
+                dropName: "\n"
                 onInvoked: root.newGroupRequested()
             }
             Place {
                 Layout.fillWidth: true
-                visible: Store.groups.length > 0 && root.hasUngrouped
+                // While dragging a grouped connection: out of its group.
+                visible: (Store.groups.length > 0 && root.hasUngrouped) || (root.dragging && root.dragGroup !== "")
+                dropTarget: root.dragging && root.dragGroup !== ""
+                dropName: ""
                 target: "group:"; text: qsTr("No Group"); icon.name: "folder-open"
                 count: { Store.connections; return root.countOf(target) }
             }
@@ -214,8 +239,8 @@ QQC2.Control {
         id: deleteGroupDialog
         property string name: ""
         readonly property int members: { Store.connections; return Store.membersOf(name) }
-        title: qsTr("Delete group \"%1\"?").arg(name)
-        subtitle: members > 0 ? qsTr("Its %n connection(s) stay, without a group.", "", members) : qsTr("The group has no connections.")
+        title: Plain.plain(qsTr("Delete group \"%1\"?").arg(name))
+        subtitle: members > 0 ? qsTr("Its %n connection(s) stay, without a group.", "", members) : qsTr("The group has no connections.") // plain-ok: constants
         standardButtons: Kirigami.Dialog.Ok | Kirigami.Dialog.Cancel
         onAccepted: {
             const gone = name
@@ -230,8 +255,8 @@ QQC2.Control {
         id: deleteCredentialDialog
         property string cid: ""
         readonly property var users: { Store.connections; Store.groupSettings; return Store.credentialUsers(cid) }
-        title: qsTr("Delete \"%1\"?").arg(Store.credentialLabel(Store.credential(cid)))
-        subtitle: users.connections || users.groups ? qsTr("Its connections will ask for credentials. Its password leaves the keyring.")
+        title: Plain.plain(qsTr("Delete \"%1\"?").arg(Store.credentialLabel(Store.credential(cid))))
+        subtitle: users.connections || users.groups ? qsTr("Its connections will ask for credentials. Its password leaves the keyring.") // plain-ok: constants
                                                    : qsTr("Its password leaves the keyring.")
         standardButtons: Kirigami.Dialog.Ok | Kirigami.Dialog.Cancel
         onAccepted: {

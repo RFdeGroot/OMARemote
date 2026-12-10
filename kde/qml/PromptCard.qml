@@ -35,8 +35,16 @@ FocusScope {
         else
             forceActiveFocus()
     }
-    onPromptChanged: Qt.callLater(focusFirst)
+    onPromptChanged: {
+        passwordField.text = ""
+        Qt.callLater(focusFirst)
+    }
     Component.onCompleted: focusFirst()
+
+    function cancel() {
+        passwordField.text = ""
+        root.cancelled()
+    }
 
     function submit() {
         root.credentials(userField.text, domainField.text, passwordField.text)
@@ -45,7 +53,7 @@ FocusScope {
 
     Keys.onPressed: function (event) {
         if (event.key === Qt.Key_Escape) {
-            root.cancelled()
+            root.cancel()
             event.accepted = true
         } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && root.isTrust) {
             root.certificate(1)
@@ -140,7 +148,7 @@ FocusScope {
                 Layout.fillWidth: true
                 spacing: Kirigami.Units.smallSpacing
                 Item { Layout.fillWidth: true }
-                QQC2.Button { text: qsTr("Cancel"); icon.name: "dialog-cancel"; onClicked: root.cancelled() }
+                QQC2.Button { text: qsTr("Cancel"); icon.name: "dialog-cancel"; onClicked: root.cancel() }
                 QQC2.Button {
                     visible: root.prompt.kind === "cert"
                     text: qsTr("Once")
@@ -148,7 +156,7 @@ FocusScope {
                 }
                 QQC2.Button {
                     highlighted: true
-                    text: root.isTrust ? qsTr("Trust") : qsTr("Sign in")
+                    text: root.isTrust ? qsTr("Trust") : qsTr("Sign in") // plain-ok: constants
                     icon.name: root.isTrust ? "dialog-ok" : "network-connect"
                     onClicked: root.isTrust ? root.certificate(1) : root.submit()
                 }

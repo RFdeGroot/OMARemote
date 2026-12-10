@@ -4,6 +4,7 @@ import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import OMARemote
 import DeskHatch
+import "js/Plain.js" as Plain
 
 // One session: the remote picture fills the tab; in front of it, while connecting a busy
 // indicator, a question from the session, or why it ended.
@@ -105,8 +106,8 @@ Item {
             anchors.centerIn: parent
             width: parent.width - Kirigami.Units.gridUnit * 4
             icon.name: root.session && root.session.state === "failed" ? "dialog-error" : "network-disconnect"
-            text: root.session && root.session.state === "failed" ? qsTr("The connection failed") : qsTr("The session has ended")
-            explanation: root.session && root.session.error ? String(root.session.error) : ""
+            text: root.session && root.session.state === "failed" ? qsTr("The connection failed") : qsTr("The session has ended") // plain-ok: constants
+            explanation: root.session && root.session.error ? Plain.plain(root.session.error) : ""
             helpfulAction: Kirigami.Action {
                 icon.name: "view-refresh"
                 text: qsTr("Reconnect")

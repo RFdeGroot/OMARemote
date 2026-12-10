@@ -24,6 +24,8 @@ QQC2.Control {
     signal restoreRequested()
     signal purgeRequested()
     signal newRequested()
+    signal saveQuickRequested()
+    signal forgetQuickRequested()
 
     // In Recently deleted: it can come back or go for good, nothing else.
     readonly property bool inTrash: !!connection && !!connection.trashedAt
@@ -68,8 +70,8 @@ QQC2.Control {
             width: parent.width - Kirigami.Units.gridUnit * 4
             visible: root.connection === null
             icon.name: Store.connections.length === 0 ? "network-workgroup" : "preferences-system-network"
-            text: Store.connections.length === 0 ? qsTr("No connections yet") : qsTr("Nothing selected")
-            explanation: Store.connections.length === 0 ? qsTr("Add a computer you want to connect to.")
+            text: Store.connections.length === 0 ? qsTr("No connections yet") : qsTr("Nothing selected") // plain-ok: constants
+            explanation: Store.connections.length === 0 ? qsTr("Add a computer you want to connect to.") // plain-ok: constants
                                                         : qsTr("Pick a connection from the list.")
             helpfulAction: Kirigami.Action {
                 icon.name: "list-add"
@@ -107,12 +109,14 @@ QQC2.Control {
                         spacing: 0
                         Layout.fillWidth: true
                         Kirigami.Heading {
+                            textFormat: Text.PlainText
                             text: root.connection ? (root.connection.name || root.connection.host) : ""
                             level: 1
                             elide: Text.ElideRight
                             Layout.fillWidth: true
                         }
                         QQC2.Label {
+                            textFormat: Text.PlainText
                             text: root.connection ? String(root.connection.protocol || "rdp").toUpperCase() + " · " + Format.address(root.connection) : ""
                             elide: Text.ElideRight
                             Layout.fillWidth: true
@@ -124,9 +128,9 @@ QQC2.Control {
                         Layout.alignment: Qt.AlignTop
                         readonly property bool on: !!root.connection && !!root.connection.favourite
                         icon.name: on ? "starred-symbolic" : "non-starred-symbolic"
-                        text: on ? qsTr("Remove from Favourites") : qsTr("Add to Favourites")
+                        text: on ? qsTr("Remove from Favourites") : qsTr("Add to Favourites") // plain-ok: constants
                         display: QQC2.AbstractButton.IconOnly
-                        QQC2.ToolTip.text: text
+                        QQC2.ToolTip.text: text // plain-ok: the constant text above
                         QQC2.ToolTip.visible: hovered
                         onClicked: root.favouriteRequested()
                     }
@@ -137,6 +141,7 @@ QQC2.Control {
                     visible: root.inTrash
                     wrapMode: Text.Wrap
                     opacity: 0.7
+                    textFormat: Text.PlainText
                     text: !root.inTrash ? "" : qsTr("Deleted %1").arg(Format.ago(Math.floor(root.connection.trashedAt / 1000)))
                           + (root.connection.trashedFrom && root.connection.trashedFrom !== "local" ? qsTr(" on %1").arg(root.connection.trashedFrom) : "")
                           + qsTr(". Kept for 30 days, with its user name and password, then deleted for good.")
@@ -153,10 +158,33 @@ QQC2.Control {
                     Layout.fillWidth: true
                     highlighted: true
                     icon.name: root.inTrash ? "edit-undo" : "network-connect"
-                    text: root.inTrash ? qsTr("Restore") : root.running ? qsTr("Show Session") : qsTr("Connect")
-                    QQC2.ToolTip.text: root.inTrash ? qsTr("Restore") : qsTr("%1 (Enter)").arg(text)
+                    text: root.inTrash ? qsTr("Restore") : root.running ? qsTr("Show Session") : qsTr("Connect") // plain-ok: constants
+                    QQC2.ToolTip.text: root.inTrash ? qsTr("Restore") : qsTr("%1 (Enter)").arg(text) // plain-ok: constants
                     QQC2.ToolTip.visible: hovered
                     onClicked: root.inTrash ? root.restoreRequested() : root.connectRequested()
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    visible: root.quick
+                    spacing: Kirigami.Units.smallSpacing
+                    QQC2.Button {
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 1
+                        icon.name: "document-save"
+                        text: qsTr("Save as Connection…")
+                        onClicked: root.saveQuickRequested()
+                    }
+                    QQC2.Button {
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 1
+                        icon.name: "edit-delete"
+                        icon.color: Kirigami.Theme.negativeTextColor
+                        palette.buttonText: Kirigami.Theme.negativeTextColor
+                        text: qsTr("Forget")
+                        QQC2.ToolTip.text: qsTr("Forget (Del)")
+                        QQC2.ToolTip.visible: hovered
+                        onClicked: root.forgetQuickRequested()
+                    }
                 }
                 RowLayout {
                     Layout.fillWidth: true
@@ -186,7 +214,7 @@ QQC2.Control {
                         icon.name: "edit-delete"
                         icon.color: Kirigami.Theme.negativeTextColor
                         palette.buttonText: Kirigami.Theme.negativeTextColor
-                        text: root.inTrash ? qsTr("Delete Now…") : qsTr("Delete…")
+                        text: root.inTrash ? qsTr("Delete Now…") : qsTr("Delete…") // plain-ok: constants
                         QQC2.ToolTip.text: qsTr("Delete (Del)")
                         QQC2.ToolTip.visible: hovered
                         onClicked: root.inTrash ? root.purgeRequested() : root.deleteRequested()
@@ -223,6 +251,7 @@ QQC2.Control {
                                 QQC2.Label {
                                     Layout.fillWidth: true
                                     elide: Text.ElideRight
+                                    textFormat: Text.PlainText
                                     text: (card.modelData.state === "connected" ? qsTr("Connected")
                                          : card.modelData.state === "connecting" ? (card.modelData.stage || qsTr("Connecting")) + "…"
                                          : card.modelData.state === "failed" ? qsTr("Failed") : qsTr("Ended"))
@@ -275,8 +304,8 @@ QQC2.Control {
                     visible: value !== ""
                     Layout.fillWidth: true
                     spacing: 0
-                    QQC2.Label { text: parent.label; font: Kirigami.Theme.smallFont; opacity: 0.7 }
-                    QQC2.Label { text: parent.value; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                    QQC2.Label { text: parent.label; textFormat: Text.PlainText; font: Kirigami.Theme.smallFont; opacity: 0.7 }
+                    QQC2.Label { text: parent.value; textFormat: Text.PlainText; wrapMode: Text.Wrap; Layout.fillWidth: true }
                 }
                 Fact { label: qsTr("Account"); value: root.connection ? root.account(root.connection) : "" }
                 Fact {

@@ -6,6 +6,7 @@ import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import DeskHatch
 import "js/Icons.js" as Icons
+import "js/Plain.js" as Plain
 
 // The connections list docked beside the session tabs while pinned: running sessions under Active,
 // the rest under their groups. The session area gives up this width.
@@ -65,7 +66,7 @@ QQC2.Control {
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: 0
-                        Kirigami.ListSectionHeader { Layout.fillWidth: true; text: section.modelData.title }
+                        Kirigami.ListSectionHeader { Layout.fillWidth: true; text: Plain.plain(section.modelData.title) }
                         // The unpin button sits on the first heading, as in Omarchy.
                         QQC2.ToolButton {
                             visible: section.index === 0
@@ -86,7 +87,7 @@ QQC2.Control {
                             readonly property bool running: Sessions.activeFor(modelData.id).length > 0
                             Layout.fillWidth: true
                             highlighted: modelData.id === root.currentConnection
-                            text: modelData.name || modelData.host
+                            text: Plain.plain(modelData.name || modelData.host)
                             icon.name: Icons.protocol(modelData.protocol)
                             onClicked: running ? root.switchRequested(modelData.id) : root.connectRequested(modelData.id)
                             contentItem: RowLayout {
@@ -96,8 +97,9 @@ QQC2.Control {
                                     Layout.preferredWidth: Kirigami.Units.iconSizes.small
                                     Layout.preferredHeight: Kirigami.Units.iconSizes.small
                                 }
-                                QQC2.Label { text: row.text; elide: Text.ElideRight; Layout.fillWidth: true }
+                                QQC2.Label { text: row.text; textFormat: Text.PlainText; elide: Text.ElideRight; Layout.fillWidth: true }
                                 QQC2.Label {
+                                    textFormat: Text.PlainText
                                     text: String(row.modelData.protocol || "rdp").toUpperCase()
                                     font: Kirigami.Theme.smallFont
                                     opacity: 0.7
@@ -110,7 +112,7 @@ QQC2.Control {
                                     color: Sessions.stateFor(row.modelData.id) === "connected" ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.neutralTextColor
                                 }
                             }
-                            QQC2.ToolTip.text: row.running ? qsTr("Show session") : qsTr("Connect")
+                            QQC2.ToolTip.text: row.running ? qsTr("Show session") : qsTr("Connect") // plain-ok: constants
                             QQC2.ToolTip.visible: hovered
                             QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
                         }

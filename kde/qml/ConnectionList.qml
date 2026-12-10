@@ -7,6 +7,7 @@ import org.kde.kirigami as Kirigami
 import DeskHatch
 import "js/Format.js" as Format
 import "js/Icons.js" as Icons
+import "js/Plain.js" as Plain
 
 // The middle pane: search and the connections of the chosen place. It only reports what the user
 // asked for; Main does it. The sort and what each filter shows follow ui/Body.qml.
@@ -29,6 +30,19 @@ QQC2.Control {
     signal deleteRequested(string id)
     signal restoreRequested(string id)
     signal purgeRequested(string id)
+    // A quick connection (typed, not saved; this system's only): kept as a connection, or forgotten.
+    signal saveQuickRequested(string id)
+    signal forgetQuickRequested(string id)
+    // Dragging a row: the group headings take it, as do the groups in the sidebar (Main draws what
+    // follows the pointer and moves the connection).
+    property bool rowDragging: false
+    property string dragGroup: ""
+    signal rowDragStarted(string id)
+    signal dragMoved(real sceneX, real sceneY)
+    signal rowDragEnded()
+    // The rows were rebuilt under a drag (a sync, an edit): the row that was dragged is gone.
+    signal rowDragCancelled()
+    signal droppedOnGroup(string name)
     // The selection is not in this list (a new or duplicated connection): show everything.
     signal showAllRequested()
 
@@ -74,10 +88,14 @@ QQC2.Control {
     // Rebuilds the rows; the selection stays by id, else the first row is selected.
     function rebuild() {
         const rows = listed()
+        if (filter === "active")
+            activeKey = activeIds()
+        if (rowDragging)
+            rowDragCancelled()
         rowsModel.clear()
         for (const c of rows)
             rowsModel.append({ cid: c.id, name: c.name || c.host || "", address: Format.address(c), protocol: c.protocol || "rdp",
-                               section: grouped ? (c.group || qsTr("Other")).toUpperCase() : "", group: c.group || "",
+                               section: grouped ? "G" + (c.group || "") : "", quick: c.quick === true, group: c.group || "",
                                account: Format.account(c), seen: c.lastConnected > 0 ? Format.ago(c.lastConnected) : "",
                                favourite: c.favourite === true, trashedAt: c.trashedAt || 0,
                                status: Sessions.stateFor(c.id) })
@@ -116,18 +134,43 @@ QQC2.Control {
     onFilterChanged: Qt.callLater(rebuild)
     onQueryChanged: Qt.callLater(rebuild)
 
+    // The active filter: the ids of the rows as last built, and whether a rebuild waits for a drag to end.
+    property string activeKey: ""
+    property bool activeStale: false
+    function activeIds() {
+        return Store.connections.concat(Store.quick).filter(c => Sessions.activeFor(c.id).length > 0)
+            .map(c => c.id).sort().join(",")
+    }
+    // A drag that ends brings the rebuild that was held back.
+    onRowDraggingChanged: {
+        if (!rowDragging && activeStale) {
+            activeStale = false
+            Qt.callLater(refreshStates)
+        }
+    }
+
     function refreshStates() {
         if (filter === "active") {
-            rebuild()
-            return
+            // Only when the set of active connections changed, and never under a drag.
+            const key = activeIds()
+            if (key !== activeKey) {
+                if (rowDragging) {
+                    activeStale = true
+                    return
+                }
+                activeKey = key
+                rebuild()
+                return
+            }
         }
         for (let i = 0; i < rowsModel.count; ++i)
             rowsModel.setProperty(i, "status", Sessions.stateFor(rowsModel.get(i).cid))
     }
 
-    function popupMenu(cid, favourite) {
+    function popupMenu(cid, favourite, quick) {
         rowMenu.cid = cid
         rowMenu.favourite = favourite
+        rowMenu.quick = quick
         rowMenu.popup()
     }
 
@@ -154,18 +197,22 @@ QQC2.Control {
         id: rowMenu
         property string cid: ""
         property bool favourite: false
-        // Recently deleted: it can come back or go for good, nothing else.
+        property bool quick: false
+        // Recently deleted: it can come back or go for good, nothing else. A quick connection can be
+        // kept as a connection or forgotten.
         QQC2.MenuItem { visible: !root.inTrash; height: visible ? implicitHeight : 0; icon.name: "network-connect"; text: qsTr("Connect"); onTriggered: root.connectRequested(rowMenu.cid) }
-        QQC2.MenuItem { visible: !root.inTrash; height: visible ? implicitHeight : 0; icon.name: "document-edit"; text: qsTr("Edit…"); onTriggered: root.editRequested(rowMenu.cid) }
-        QQC2.MenuItem { visible: !root.inTrash; height: visible ? implicitHeight : 0; icon.name: "edit-copy"; text: qsTr("Duplicate"); onTriggered: root.duplicateRequested(rowMenu.cid) }
+        QQC2.MenuItem { visible: rowMenu.quick; height: visible ? implicitHeight : 0; icon.name: "document-save"; text: qsTr("Save as Connection…"); onTriggered: root.saveQuickRequested(rowMenu.cid) }
+        QQC2.MenuItem { visible: rowMenu.quick; height: visible ? implicitHeight : 0; icon.name: "edit-delete"; text: qsTr("Forget"); onTriggered: root.forgetQuickRequested(rowMenu.cid) }
+        QQC2.MenuItem { visible: !root.inTrash && !rowMenu.quick; height: visible ? implicitHeight : 0; icon.name: "document-edit"; text: qsTr("Edit…"); onTriggered: root.editRequested(rowMenu.cid) }
+        QQC2.MenuItem { visible: !root.inTrash && !rowMenu.quick; height: visible ? implicitHeight : 0; icon.name: "edit-copy"; text: qsTr("Duplicate"); onTriggered: root.duplicateRequested(rowMenu.cid) }
         QQC2.MenuItem {
-            visible: !root.inTrash
+            visible: !root.inTrash && !rowMenu.quick
             height: visible ? implicitHeight : 0
             icon.name: rowMenu.favourite ? "bookmark-remove" : "bookmark-new"
-            text: rowMenu.favourite ? qsTr("Remove from Favourites") : qsTr("Add to Favourites")
+            text: rowMenu.favourite ? qsTr("Remove from Favourites") : qsTr("Add to Favourites") // plain-ok: constants
             onTriggered: root.favouriteRequested(rowMenu.cid)
         }
-        QQC2.MenuItem { visible: !root.inTrash; height: visible ? implicitHeight : 0; icon.name: "edit-delete"; text: qsTr("Delete…"); onTriggered: root.deleteRequested(rowMenu.cid) }
+        QQC2.MenuItem { visible: !root.inTrash && !rowMenu.quick; height: visible ? implicitHeight : 0; icon.name: "edit-delete"; text: qsTr("Delete…"); onTriggered: root.deleteRequested(rowMenu.cid) }
         QQC2.MenuItem { visible: root.inTrash; height: visible ? implicitHeight : 0; icon.name: "edit-undo"; text: qsTr("Restore"); onTriggered: root.restoreRequested(rowMenu.cid) }
         QQC2.MenuItem { visible: root.inTrash; height: visible ? implicitHeight : 0; icon.name: "edit-delete"; text: qsTr("Delete Now…"); onTriggered: root.purgeRequested(rowMenu.cid) }
     }
@@ -182,16 +229,49 @@ QQC2.Control {
                 clip: true
                 currentIndex: -1
                 keyNavigationEnabled: true
+                // The wheel and touchpad scroll; a pressed button drags a connection instead of the list.
+                acceptedButtons: Qt.NoButton
+                boundsBehavior: Flickable.StopAtBounds
                 activeFocusOnTab: true
                 onCurrentIndexChanged: if (!restoring && currentIndex >= 0 && currentIndex < rowsModel.count) root.selectedId = rowsModel.get(currentIndex).cid
                 Keys.onReturnPressed: if (currentIndex >= 0 && !root.inTrash) root.connectRequested(root.selectedId)
                 Keys.onEnterPressed: if (currentIndex >= 0 && !root.inTrash) root.connectRequested(root.selectedId)
-                Keys.onDeletePressed: if (currentIndex >= 0) (root.inTrash ? root.purgeRequested(root.selectedId) : root.deleteRequested(root.selectedId))
+                Keys.onDeletePressed: {
+                    if (currentIndex < 0)
+                        return
+                    if (rowsModel.get(currentIndex).quick)
+                        root.forgetQuickRequested(root.selectedId)
+                    else
+                        root.inTrash ? root.purgeRequested(root.selectedId) : root.deleteRequested(root.selectedId)
+                }
                 section.property: root.grouped ? "section" : ""
-                section.delegate: Kirigami.ListSectionHeader {
+                // "G" and the group's name ("G" alone: no group), so a heading says which group it is.
+                section.delegate: Item {
+                    id: heading
                     required property string section
+                    readonly property string groupName: section.slice(1)
                     width: ListView.view.width
-                    text: section
+                    height: headingText.implicitHeight
+                    Kirigami.ListSectionHeader {
+                        id: headingText
+                        width: parent.width
+                        text: Plain.plain(heading.groupName !== "" ? heading.groupName.toUpperCase() : qsTr("OTHER"))
+                    }
+                    Rectangle {
+                        anchors.fill: parent
+                        visible: headingDrop.containsDrag
+                        radius: 3
+                        color: "transparent"
+                        border.width: 2
+                        border.color: Kirigami.Theme.highlightColor
+                    }
+                    DropArea {
+                        id: headingDrop
+                        anchors.fill: parent
+                        enabled: root.rowDragging && heading.groupName !== root.dragGroup
+                        keys: ["connection"]
+                        onDropped: root.droppedOnGroup(heading.groupName)
+                    }
                 }
 
                 Kirigami.PlaceholderMessage {
@@ -202,14 +282,14 @@ QQC2.Control {
                              : root.inTrash ? "user-trash"
                              : root.filter === "favourites" ? "starred-symbolic"
                              : root.filter === "active" ? "network-disconnect" : "network-workgroup"
-                    text: query !== "" ? qsTr("No matches")
+                    text: query !== "" ? qsTr("No matches") // plain-ok: constants
                         : root.inTrash ? qsTr("Nothing deleted")
                         : root.filter === "favourites" ? qsTr("No favourites yet")
                         : root.filter === "recent" ? qsTr("Nothing connected to yet")
                         : root.filter === "active" ? qsTr("No active sessions")
                         : root.filter === "all" ? qsTr("No connections yet")
                         : qsTr("Nothing here")
-                    explanation: root.inTrash ? qsTr("Deleted connections are kept here for 30 days.")
+                    explanation: root.inTrash ? qsTr("Deleted connections are kept here for 30 days.") // plain-ok: constants
                                : root.filter === "favourites" ? qsTr("Mark a connection with the star to find it here.") : ""
                 }
 
@@ -221,6 +301,7 @@ QQC2.Control {
                     required property string address
                     required property string protocol
                     required property string group
+                    required property bool quick
                     required property string account
                     required property string seen
                     required property bool favourite
@@ -235,8 +316,16 @@ QQC2.Control {
                         acceptedButtons: Qt.RightButton
                         onTapped: {
                             row.ListView.view.currentIndex = row.index
-                            root.popupMenu(row.cid, row.favourite)
+                            root.popupMenu(row.cid, row.favourite, row.quick)
                         }
+                    }
+                    // A saved connection is dragged onto a group; the drag starts after a small move.
+                    DragHandler {
+                        enabled: !root.inTrash && !row.quick
+                        target: null
+                        dragThreshold: Kirigami.Units.gridUnit / 2
+                        onActiveChanged: active ? root.rowDragStarted(row.cid) : root.rowDragEnded()
+                        onCentroidChanged: if (active) root.dragMoved(centroid.scenePosition.x, centroid.scenePosition.y)
                     }
                     contentItem: RowLayout {
                         spacing: Kirigami.Units.largeSpacing
@@ -250,7 +339,7 @@ QQC2.Control {
                             Layout.fillWidth: true
                             RowLayout {
                                 spacing: Kirigami.Units.smallSpacing
-                                QQC2.Label { text: row.name; elide: Text.ElideRight }
+                                QQC2.Label { text: row.name; textFormat: Text.PlainText; elide: Text.ElideRight }
                                 Kirigami.Icon {
                                     visible: row.favourite && !root.inTrash
                                     source: "starred-symbolic"
@@ -268,6 +357,7 @@ QQC2.Control {
                                     QQC2.Label {
                                         id: chip
                                         anchors.centerIn: parent
+                                        textFormat: Text.PlainText
                                         text: row.protocol.toUpperCase()
                                         font: Kirigami.Theme.smallFont
                                         opacity: 0.7
@@ -276,6 +366,7 @@ QQC2.Control {
                                 Item { Layout.fillWidth: true }
                             }
                             QQC2.Label {
+                                textFormat: Text.PlainText
                                 text: row.account ? row.account + " @ " + row.address : row.address
                                 elide: Text.ElideRight
                                 Layout.fillWidth: true
@@ -287,13 +378,15 @@ QQC2.Control {
                             spacing: 0
                             QQC2.Label {
                                 Layout.alignment: Qt.AlignRight
+                                textFormat: Text.PlainText
                                 text: root.inTrash ? qsTr("Deleted %1").arg(Format.ago(Math.floor(row.trashedAt / 1000))) : row.seen
                                 font: Kirigami.Theme.smallFont
                                 opacity: 0.7
                             }
                             QQC2.Label {
                                 Layout.alignment: Qt.AlignRight
-                                text: row.group
+                                textFormat: Text.PlainText
+                                text: row.quick ? qsTr("Quick") : row.group
                                 font: Kirigami.Theme.smallFont
                                 opacity: 0.7
                             }
@@ -308,7 +401,7 @@ QQC2.Control {
                                  : Kirigami.Theme.neutralTextColor
                         }
                     }
-                    QQC2.ToolTip.text: row.status === "connected" ? qsTr("Connected")
+                    QQC2.ToolTip.text: row.status === "connected" ? qsTr("Connected") // plain-ok: constants
                                      : row.status === "connecting" ? qsTr("Connecting…")
                                      : row.status === "failed" ? qsTr("Last connection failed") : ""
                     QQC2.ToolTip.visible: hovered && row.status !== ""

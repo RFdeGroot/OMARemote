@@ -4,6 +4,7 @@ import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import DeskHatch
 import "js/Limits.js" as Limits
+import "js/Plain.js" as Plain
 
 // A group of connections: its name, a credential set and any connection setting. A setting left at
 // "—" is not set by the group; its connections decide it themselves. Also makes new groups (open
@@ -172,6 +173,8 @@ QQC2.ApplicationWindow {
     }
 
     onClosing: serial++
+    // A typed password does not outlive the editor, saved or not.
+    onVisibleChanged: if (!visible) newPassword = ""
 
     title: isNew ? qsTr("New Group") : qsTr("Edit Group — %1").arg(originalName)
     modality: Qt.WindowModal
@@ -195,6 +198,7 @@ QQC2.ApplicationWindow {
         }
         QQC2.Label {
             visible: field.help !== ""
+            textFormat: Text.PlainText
             text: field.help
             font: Kirigami.Theme.smallFont
             opacity: 0.7
@@ -205,8 +209,8 @@ QQC2.ApplicationWindow {
 
     Kirigami.PromptDialog {
         id: deleteDialog
-        title: qsTr("Delete group \"%1\"?").arg(root.originalName)
-        subtitle: root.members > 0
+        title: Plain.plain(qsTr("Delete group \"%1\"?").arg(root.originalName))
+        subtitle: root.members > 0 // plain-ok: constants
                   ? qsTr("Its %n connection(s) stay, without a group.", "", root.members)
                   : qsTr("The group has no connections.")
         standardButtons: Kirigami.Dialog.Ok | Kirigami.Dialog.Cancel
@@ -226,7 +230,7 @@ QQC2.ApplicationWindow {
     header: Kirigami.InlineMessage {
         visible: root.error !== ""
         type: Kirigami.MessageType.Error
-        text: root.error
+        text: Plain.plain(root.error)
         showCloseButton: true
         onVisibleChanged: if (!visible) root.error = ""
     }
@@ -243,6 +247,7 @@ QQC2.ApplicationWindow {
                 wrapMode: Text.Wrap
                 Layout.maximumWidth: Kirigami.Units.gridUnit * 24
                 opacity: 0.7
+                textFormat: Text.PlainText
                 text: root.isNew ? qsTr("Then drag connections onto it in the sidebar, or choose it in a connection's editor.")
                       : qsTr("%n connection(s). Settings left at — are up to each connection.", "", root.members)
             }
@@ -460,7 +465,7 @@ QQC2.ApplicationWindow {
             Layout.margins: Kirigami.Units.smallSpacing
             checked: root.apply
             onToggled: root.apply = checked
-            text: qsTr("Apply to the %n connection(s) in this group: their own values for these settings go", "", root.members)
+            text: qsTr("Apply to the %n connection(s) in this group: their own values for these settings go", "", root.members) // plain-ok: constants
                   + (root.credential ? qsTr(", and they inherit its credentials") : "")
         }
         QQC2.DialogButtonBox {

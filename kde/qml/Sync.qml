@@ -58,19 +58,33 @@ QtObject {
 
     // ---------------------------------------------------------------- one round
 
-    // What the user allowed for the next round: system names, and connection ids or group:<name>.
+    // What the user allowed, until the next round takes it (one round: it is gone at its start, and
+    // what a round sends is cleared when that round ends, however it ends): system names, and
+    // connection ids or group:<name>. A round that is put off (busy, paused) keeps it for the later one.
+    property var pendingAllow: []
+    property var pendingAllowAddress: []
+    // What the running round was given.
     property var allow: []
     property var allowAddress: []
 
-    function syncNow(allowDeletionsFrom, allowAddressFor) {
+    // The user's answer to a question: a round that carries it, soon as it can start.
+    function syncAllowing(deletionsFrom, addressFor) {
+        root.pendingAllow = root.pendingAllow.concat(deletionsFrom || [])
+        root.pendingAllowAddress = root.pendingAllowAddress.concat(addressFor || [])
+        syncNow()
+    }
+
+    function syncNow() {
         if (!enabled || !Store.loaded || Store.broken)
             return
         if (root.busy || paused || Store.busy) {
             again.restart()
             return
         }
-        root.allow = allowDeletionsFrom || []
-        root.allowAddress = allowAddressFor || root.allowAddress
+        root.allow = root.pendingAllow
+        root.allowAddress = root.pendingAllowAddress
+        root.pendingAllow = []
+        root.pendingAllowAddress = []
         root.busy = true
         // Names go in the environment, as JSON lists, never on the command line.
         Backend.call(["sync"], undefined, root.finished,
@@ -80,6 +94,8 @@ QtObject {
 
     function finished(result, text, code) {
         root.busy = false
+        root.allow = []
+        root.allowAddress = []
         if (!result || typeof result !== "object") {
             root.lastError = code < 0 ? qsTr("Sync took too long and was stopped") : qsTr("Sync gave no answer")
             root.notice(root.lastError, true)
@@ -91,8 +107,6 @@ QtObject {
             return
         }
         root.lastError = ""
-        root.allow = []
-        root.allowAddress = []
         root.systemName = result.system || root.systemName
         Store.read() // the merge is in connections.json already
         const gone = result.purged || []
@@ -130,7 +144,7 @@ QtObject {
             return
         const ids = p.map(x => x.id)
         if (accept) {
-            syncNow(root.allow, ids)
+            syncAllowing([], ids)
         } else {
             Store.run("touch", { ids: ids.filter(i => i.indexOf("group:") !== 0) })
             Store.run("touch-groups", { names: ids.filter(i => i.indexOf("group:") === 0).map(i => i.slice(6)) },
@@ -145,7 +159,7 @@ QtObject {
         if (!p)
             return
         if (trashThem) {
-            syncNow([p.system])
+            syncAllowing([p.system], [])
         } else {
             // Newer than the deletion: they sync back to the other system.
             Store.run("touch", { ids: p.ids }, function () {
@@ -154,16 +168,197 @@ QtObject {
         }
     }
 
-    // The question was closed without an answer: the next round asks again.
-    function dismiss() {
+    // A question closed without an answer: the next round asks again. Each its own, so closing one
+    // leaves the other waiting.
+    function dismissDeletion() {
         root.pending = null
+    }
+    function dismissAddress() {
         root.pendingAddress = []
+    }
+
+    // ---------------------------------------------------------------- the desktop's file chooser
+
+    // The file chooser could not open: Settings then shows a path field for export and import.
+    property bool noChooser: false
+    property bool choosing: false
+    readonly property string lastPath: Store.ui.exportPath || "~/omaremote-connections.json"
+
+    // Through xdg-desktop-portal, whichever chooser the desktop set. mode: save, import or 1remote
+    // (bin/omaremote-session pick); done(path, paths) when a file was chosen.
+    function browse(mode, title, name, done) {
+        if (choosing)
+            return
+        choosing = true
+        const args = ["pick", mode, "--title", title, "--current", lastPath].concat(name ? ["--name", name] : [])
+        Backend.call(args, undefined, function (answer) {
+            root.choosing = false
+            if (!answer || answer.error) {
+                root.noChooser = true
+                root.notice(qsTr("No file chooser available: type the path in the field"), true)
+                return
+            }
+            if (answer.path)
+                done(answer.path, answer.paths || [answer.path])
+        }, undefined, { deadline: 0 }) // the chooser stays open as long as the user takes
+    }
+
+    // ---------------------------------------------------------------- by hand
+
+    // What happened last, for Settings (this system's own, in Store.ui): lastExport {file, connections, at},
+    // lastImport {what, added, updated, at}; at in seconds.
+    function remember(key, value) {
+        value.at = Math.floor(Date.now() / 1000)
+        Store.setUi(key, value)
+    }
+
+    property bool transferring: false
+
+    // Export… : the chooser, or the typed path when there is no chooser.
+    function exportVia(typed) {
+        if (noChooser && typed.trim() !== "")
+            exportTo(typed.trim())
+        else
+            browse("save", qsTr("Export OMARemote connections"), "omaremote-connections.json", path => root.exportTo(path))
+    }
+
+    function exportTo(path) {
+        if (!path.trim() || transferring)
+            return
+        Store.setUi("exportPath", path)
+        transferring = true
+        Backend.call(["export", path.trim()], undefined, function (answer) {
+            root.transferring = false
+            if (!answer || answer.error || answer.file === undefined) {
+                root.notice(qsTr("Export failed: check the path"), true)
+                return
+            }
+            root.remember("lastExport", { file: answer.file, connections: answer.connections })
+            root.notice(qsTr("Exported %1 connections to %2").arg(answer.connections).arg(answer.file), false)
+        })
+    }
+
+    // Import… : OMARemote's own export (or a sync folder's file) merges in; anything else
+    // (.rdp files) goes through the preview like Remmina does.
+    function importVia(typed) {
+        if (noChooser && typed.trim() !== "")
+            importChosen([typed.trim()])
+        else
+            browse("import", qsTr("Import connections"), "", (path, paths) => root.importChosen(paths))
+    }
+
+    function importChosen(paths) {
+        const foreign = paths.filter(p => !/\.json$/i.test(p))
+        // A foreign file's path (an .rdp, a 1Remote .db) is not kept: it would go on the command line
+        // as `--current`. Its folder is enough for the chooser to open there.
+        Store.setUi("exportPath", foreign.length > 0 ? (paths[0].replace(/\/[^\/]*$/, "") || "/") : paths[0])
+        if (foreign.length > 0) {
+            scanForeign(foreign, foreign.length === 1 ? foreign[0].replace(/^.*\//, "") : qsTr("%1 files").arg(foreign.length))
+            if (foreign.length < paths.length)
+                notice(qsTr("OMARemote's own files import on their own: pick them separately"), true)
+            return
+        }
+        importFrom(paths[0])
+    }
+
+    function importFrom(path) {
+        if (!path.trim() || transferring)
+            return
+        const what = path.trim().replace(/^.*\//, "")
+        transferring = true
+        Backend.call(["import", path.trim()], undefined, function (answer) {
+            root.transferring = false
+            if (!answer || answer.error || !answer.report) {
+                root.notice(answer && answer.error ? qsTr("Import failed: %1").arg(answer.error)
+                                                   : qsTr("Import failed: not an OMARemote export"), true)
+                return
+            }
+            root.imported(answer)
+            root.remember("lastImport", { what: what, added: answer.report.added.length, updated: answer.report.updated.length })
+            const said = root.summary(answer.report)
+            root.notice(said ? qsTr("Imported: %1").arg(said) : qsTr("Import: nothing new"), false)
+        })
+    }
+
+    // After an import: the merge is in connections.json already, so reload; ids that are gone for good
+    // take their keyring passwords; the new connections are edits here, and reach the sync folder too.
+    function imported(answer) {
+        Store.read()
+        const gone = answer.purged || []
+        for (let i = 0; i < gone.length; i++)
+            root.clearPasswords(gone[i])
+        if (enabled)
+            again.restart()
+    }
+
+    // ---------------------------------------------------------------- other clients
+
+    // .rdp files, Remmina and ~/.ssh/config: a scan first (bin/omaremote-session import-scan), shown
+    // as a list to pick from; the ones picked are then added. Only ever adds: what is here already
+    // stays as it is, so importing again changes nothing.
+    // {title, sources, entries: [{ref, status, reason, protocol, name, host, port, group, username,
+    // notes, gateway}], errors}, or null.
+    property var importPreview: null
+    // What there is to find here (import-sources): Remmina's folders and whether ~/.ssh/config exists.
+    property var remminaFolders: []
+    property bool sshConfigFound: false
+
+    function scanForeign(sources, title) {
+        if (transferring)
+            return
+        transferring = true
+        // File names are often server names: in the environment, never on the command line.
+        Backend.call(["import-scan"], undefined, function (r) {
+            root.transferring = false
+            if (!r || r.error || !Array.isArray(r.entries)) {
+                root.notice(qsTr("Import failed: %1").arg(r && r.error ? r.error : qsTr("no answer")), true)
+                return
+            }
+            const errors = r.errors || []
+            if (r.entries.length === 0) {
+                root.notice(errors.length ? qsTr("Import: %1").arg(errors[0]) : qsTr("Import: no connections found"), true)
+                return
+            }
+            root.importPreview = { title: title, sources: sources, entries: r.entries, errors: errors }
+        }, { OMAREMOTE_IMPORT_SOURCES: JSON.stringify(sources) })
+    }
+    // 1Remote lives on Windows: no folder to find, so the chooser shows .db files only.
+    function import1Remote() {
+        browse("1remote", qsTr("Import from 1Remote (*.db)"), "", (path, paths) => root.scanForeign(paths, path.replace(/^.*\//, "")))
+    }
+    function importRemmina() { scanForeign(["remmina"], "Remmina") }
+    function importSshConfig() { scanForeign(["ssh-config"], "~/.ssh/config") }
+
+    function applyForeign(refs) {
+        const p = importPreview
+        root.importPreview = null
+        if (!p || refs.length === 0 || transferring)
+            return
+        transferring = true
+        Backend.call(["import-foreign"], undefined, function (answer) {
+            root.transferring = false
+            if (!answer || answer.error || !answer.report) {
+                root.notice(qsTr("Import failed: %1").arg(answer && answer.error ? answer.error : qsTr("no answer")), true)
+                return
+            }
+            root.imported(answer)
+            const n = answer.report.added.length
+            root.remember("lastImport", { what: p.title, added: n, updated: 0 })
+            root.notice(n ? qsTr("Imported: %1 added").arg(n) : qsTr("Import: nothing new"), false)
+        }, { OMAREMOTE_IMPORT_SOURCES: JSON.stringify(p.sources), OMAREMOTE_IMPORT_PICK: JSON.stringify(refs) })
+    }
+
+    function probeSources() {
+        Backend.call(["import-sources"], undefined, function (r) {
+            root.remminaFolders = r && r.remmina ? r.remmina : []
+            root.sshConfigFound = !!(r && r.sshConfig)
+        })
     }
 
     // ---------------------------------------------------------------- when to sync
 
     // After an edit here, and again whenever a round was skipped or outdated.
-    property Timer again: Timer { interval: 3000; onTriggered: root.syncNow(root.allow, root.allowAddress) }
+    property Timer again: Timer { interval: 3000; onTriggered: root.syncNow() }
 
     property Timer every: Timer {
         interval: Math.max(1, root.interval) * 60000
@@ -199,7 +394,11 @@ QtObject {
     }
 
     // A new or changed folder syncs straight away.
-    onFolderChanged: if (enabled) again.restart()
+    onFolderChanged: {
+        root.pendingAllow = []
+        root.pendingAllowAddress = []
+        if (enabled) again.restart()
+    }
 
     // Another system's file arriving (Nextcloud delivering it) syncs within seconds, not at the next
     // interval; the interval stays as the fallback. Our own file's writes are not news. The folder
@@ -218,6 +417,7 @@ QtObject {
         Backend.call(["system-name"], undefined, function (answer, text) {
             root.systemName = String(text || "").trim()
         })
+        probeSources()
         start()
     }
 }

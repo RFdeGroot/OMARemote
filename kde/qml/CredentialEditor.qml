@@ -4,6 +4,7 @@ import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import DeskHatch
 import "js/Limits.js" as Limits
+import "js/Plain.js" as Plain
 
 // One shared credential set: user name, domain, and optionally a password in the keyring.
 // As the Omarchy front end's ui/CredentialEditor.qml. Connections and groups pick a set by name;
@@ -109,6 +110,11 @@ QQC2.ApplicationWindow {
     }
 
     onClosing: serial++
+    // A typed password does not outlive the editor, saved or not.
+    onVisibleChanged: if (!visible) {
+        password = ""
+        passwordTouched = false
+    }
 
     title: isNew ? qsTr("New Credential Set") : qsTr("Edit Credential Set — %1").arg(Store.credentialLabel(cred))
     modality: Qt.WindowModal
@@ -120,8 +126,8 @@ QQC2.ApplicationWindow {
 
     Kirigami.PromptDialog {
         id: deleteDialog
-        title: qsTr("Delete \"%1\"?").arg(Store.credentialLabel(root.cred))
-        subtitle: root.users.connections || root.users.groups
+        title: Plain.plain(qsTr("Delete \"%1\"?").arg(Store.credentialLabel(root.cred)))
+        subtitle: root.users.connections || root.users.groups // plain-ok: constants
                   ? qsTr("Its connections will ask for credentials. Its password leaves the keyring.")
                   : qsTr("Its password leaves the keyring.")
         standardButtons: Kirigami.Dialog.Ok | Kirigami.Dialog.Cancel
@@ -139,7 +145,7 @@ QQC2.ApplicationWindow {
     header: Kirigami.InlineMessage {
         visible: root.error !== ""
         type: Kirigami.MessageType.Error
-        text: root.error
+        text: Plain.plain(root.error)
         showCloseButton: true
         onVisibleChanged: if (!visible) root.error = ""
     }
@@ -151,6 +157,7 @@ QQC2.ApplicationWindow {
         QQC2.Label {
             visible: !root.isNew
             Kirigami.FormData.label: qsTr("Used by:")
+            textFormat: Text.PlainText
             text: root.users.connections + " " + (root.users.connections === 1 ? qsTr("connection") : qsTr("connections"))
                   + (root.users.groups ? qsTr(" and ") + root.users.groups + " " + (root.users.groups === 1 ? qsTr("group") : qsTr("groups")) : "")
         }

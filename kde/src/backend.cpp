@@ -1,7 +1,10 @@
 #include "backend.h"
 
 #include <QDir>
+#include <QDirIterator>
+#include <QtConcurrent>
 #include <QFileInfo>
+#include <QFontDatabase>
 #include <QJsonDocument>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -11,8 +14,11 @@ namespace {
 
 // The backend bounds what it waits for (10 s each); this is for a process that hangs anyway.
 constexpr int DEADLINE_MS = 30000;
-// `read resolved` of the largest store the backend reads (16 MiB) with every connection resolved.
-constexpr qint64 ANSWER_MAX = 64 * 1024 * 1024;
+// What the backend answers at most (ANSWER_MAX_BYTES, 16 MiB, as in ui/Sync.qml); more is cut off.
+constexpr qint64 ANSWER_MAX = 16 * 1024 * 1024;
+
+// The most `*.omaremote.json` names a look at a sync folder takes (one per system: far above any).
+constexpr int FOLDER_MAX_FILES = 1000;
 
 } // namespace
 
@@ -27,6 +33,14 @@ Backend::Backend(QObject* parent) : QObject(parent)
 		m_bin = QStringLiteral("omaremote-session");
 }
 
+// QFontDatabase::FixedFont: Plasma's "Fixed width" font when Qt runs with the KDE platform theme
+// (it reads kdeglobals), else fontconfig's monospace.
+QVariantMap Backend::fixedFont() const
+{
+	const QFont font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+	return { { QStringLiteral("family"), font.family() }, { QStringLiteral("pointSize"), font.pointSizeF() } };
+}
+
 void Backend::call(const QStringList& args, const QJSValue& input, const QJSValue& done)
 {
 	call(args, input, done, QJSValue(QJSValue::UndefinedValue));
@@ -34,6 +48,14 @@ void Backend::call(const QStringList& args, const QJSValue& input, const QJSValu
 
 void Backend::call(const QStringList& args, const QJSValue& input, const QJSValue& done, const QJSValue& env)
 {
+	call(args, input, done, env, QJSValue(QJSValue::UndefinedValue));
+}
+
+void Backend::call(const QStringList& args, const QJSValue& input, const QJSValue& done, const QJSValue& env, const QJSValue& options)
+{
+	int deadlineMs = DEADLINE_MS;
+	if (options.isObject() && options.hasProperty(QStringLiteral("deadline")))
+		deadlineMs = qMax(0, options.property(QStringLiteral("deadline")).toInt());
 	auto* process = new QProcess(this);
 	auto* deadline = new QTimer(process);
 	auto* out = new QByteArray;
@@ -96,7 +118,8 @@ void Backend::call(const QStringList& args, const QJSValue& input, const QJSValu
 	});
 	connect(deadline, &QTimer::timeout, process, [process] { process->kill(); });
 	deadline->setSingleShot(true);
-	deadline->start(DEADLINE_MS);
+	if (deadlineMs > 0)
+		deadline->start(deadlineMs);
 
 	process->start();
 	if (input.isString()) {
@@ -158,6 +181,15 @@ FolderPoll::FolderPoll(QObject* parent) : QObject(parent)
 	m_settle.setInterval(300);
 	connect(&m_settle, &QTimer::timeout, this, &FolderPoll::scan);
 	connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { m_settle.start(); });
+	// The worker's answer comes back through the watcher, on this thread.
+	connect(&m_scan, &QFutureWatcher<QStringList>::finished, this, [this] {
+		const QStringList now = m_scan.result();
+		if (m_scanGeneration == m_generation) {
+			scanned(now);
+		} else {
+			scan(); // the folder changed meanwhile: look again, at the new one
+		}
+	});
 }
 
 void FolderPoll::setFolder(const QString& folder)
@@ -204,6 +236,7 @@ void FolderPoll::rearm()
 	m_settle.stop();
 	m_seen = false;
 	m_last.clear();
+	m_generation++;
 	if (!m_active || m_folder.isEmpty())
 		return;
 	m_watcher.addPath(m_folder);
@@ -213,15 +246,31 @@ void FolderPoll::rearm()
 
 void FolderPoll::scan()
 {
+	if (!m_active || m_folder.isEmpty() || m_scan.isRunning())
+		return;
+	m_scanGeneration = m_generation;
+	const QString folder = m_folder;
+	const QString ignore = m_ignore;
+	m_scan.setFuture(QtConcurrent::run([folder, ignore] {
+		// Names, times and sizes only, never contents; sorted, so two looks compare equal.
+		QStringList names;
+		QDirIterator it(folder, {QStringLiteral("*.omaremote.json")}, QDir::Files);
+		while (it.hasNext() && names.size() < FOLDER_MAX_FILES) {
+			it.next();
+			const QFileInfo f = it.fileInfo();
+			if (f.fileName() == ignore)
+				continue;
+			names << f.fileName() + QLatin1Char('|') + QString::number(f.lastModified().toMSecsSinceEpoch()) + QLatin1Char('|') + QString::number(f.size());
+		}
+		names.sort();
+		return names;
+	}));
+}
+
+void FolderPoll::scanned(const QStringList& now)
+{
 	if (!m_active || m_folder.isEmpty())
 		return;
-	QStringList now;
-	const QFileInfoList files = QDir(m_folder).entryInfoList({QStringLiteral("*.omaremote.json")}, QDir::Files, QDir::Name);
-	for (const QFileInfo& f : files) {
-		if (f.fileName() == m_ignore)
-			continue;
-		now << f.fileName() + QLatin1Char('|') + QString::number(f.lastModified().toMSecsSinceEpoch()) + QLatin1Char('|') + QString::number(f.size());
-	}
 	const bool differs = m_seen && now != m_last;
 	m_seen = true;
 	m_last = now;
