@@ -440,6 +440,11 @@ They sign in with a VNC password, or a user name and password for servers that a
 - **Quality**: *Auto* (Tight with JPEG), *High* (lossless ZRLE), *Low* (16-bit colour and strong
   compression: the least data, and the one that makes a difference to a Mac, whose server has no Tight
   or JPEG). A Retina Mac sends many pixels; its *Larger Text* display setting cuts them by four.
+- **Region** shows only part of the remote desktop, as `WxH+X+Y` in its pixels, and keeps the pointer
+  on it. A Mac sends all its screens as one desktop: a region picks one of them. The session log says
+  the desktop's size (`desktop is 5120x1440`); with two 2560x1440 screens side by side, the right one
+  is `2560x1440+2560+0`. A region past the desktop's edge is cut to it; one wholly outside (the
+  screens changed) shows the whole desktop. *Resize remote* does not resize the remote with a region.
 - **View only** watches without sending keyboard or mouse input.
 - Clipboard text goes both ways (UTF-8 where the server supports it), and the server's cursor is
   drawn locally. As with Gliff, nothing moves at connect: each side keeps its own clipboard until something

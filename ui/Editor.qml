@@ -183,6 +183,14 @@ Rectangle {
             error = "The server path has no spaces or shell characters (~/bin/gliff-server)."
             return
         }
+        // VNC: WxH+X+Y within the bounds bin/omaremote-session checks (vnc_region).
+        if (c.protocol === "vnc" && c.vncRegion) {
+            var r = /^([0-9]{1,5})x([0-9]{1,5})\+([0-9]{1,5})\+([0-9]{1,5})$/.exec(c.vncRegion)
+            if (!r || +r[1] < 1 || +r[1] > 8192 || +r[2] < 1 || +r[2] > 8192 || +r[3] > 65535 || +r[4] > 65535) {
+                error = "A region is width x height + left + top, in the remote's pixels (1920x1080+0+0)."
+                return
+            }
+        }
         if (c.credential === "new" && !String(c.username || "").trim()) {
             error = "A credential set needs a user name."
             userField.forceActiveFocus()
@@ -499,6 +507,17 @@ Rectangle {
                         value: root.d.vncQuality || "auto"
                         options: [{ value: "auto", label: "Auto" }, { value: "high", label: "High" }, { value: "low", label: "Low" }]
                         onPicked: function (v) { root.set("vncQuality", v) }
+                    }
+                }
+                FormRow {
+                    label: "Region"
+                    visible: root.isVnc
+                    help: "WxH+X+Y of the remote desktop, such as one screen of a Mac; empty: all of it"
+                    Input {
+                        maximumLength: Limits.standard
+                        placeholderText: "whole desktop  (1920x1080+0+0)"
+                        text: root.d.vncRegion || ""
+                        onTextEdited: { root.set("vncRegion", text.trim()); root.error = "" }
                     }
                 }
                 FormRow {
