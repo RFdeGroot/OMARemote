@@ -4344,6 +4344,29 @@ def terminal_font_override(value=None):
     return family, number
 
 
+TERMINAL_THEME_MAX_BYTES = 64 * 1024
+
+
+def terminal_theme_override(value=None):
+    """The path in OMAREMOTE_TERMINAL_THEME (a front end that is not Omarchy and ships its own
+    foot.ini-format palette), or None: unset, or not a plain absolute path (no control characters,
+    at most 4096 characters) to a readable regular file of at most 64 KiB. The file itself must not
+    be a symlink (lstat on the last component only: directories above it may be links, as Omarchy's
+    own default path is). The owner is not checked: a Flatpak ships it root-owned. Anything else
+    keeps Omarchy's theme, and the terminal never opens a FIFO or a huge file."""
+    value = os.environ.get("OMAREMOTE_TERMINAL_THEME") if value is None else value
+    if not value or not isinstance(value, str) or len(value) > 4096 or CONTROL_RE.search(value) \
+            or not os.path.isabs(value):
+        return None
+    try:
+        st = os.lstat(value)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > TERMINAL_THEME_MAX_BYTES or not os.access(value, os.R_OK):
+            return None
+    except (OSError, ValueError):
+        return None
+    return value
+
+
 # How fast an SSH tab scrolls, as Ghostty does with its mouse-scroll-multiplier: lines a wheel notch
 # moves (discrete) and a factor on a trackpad's pixels (precision). Read only when Ghostty is the
 # default terminal: other terminals' multipliers count differently (Omarchy sets foot's to 7).
@@ -5028,7 +5051,7 @@ def build_ssh_config(conn):
     font, font_size = terminal_font_override() or ("monospace", terminal_font_size(terminal))
     lines += [f"host={check_host(conn['host'])}", f"font={font}", f"fontSize={font_size:g}",
               f"scrollWheel={wheel:g}", f"scrollTouch={touch:g}", f"scrollbackBytes={size}",
-              *([f"scrollback={rows}"] if rows is not None else []), f"theme={THEME_TERMINAL}",
+              *([f"scrollback={rows}"] if rows is not None else []), f"theme={terminal_theme_override() or THEME_TERMINAL}",
               f"cursorStyle={cursor}", *([f"cursorBlink={int(blink)}"] if blink is not None else []),
               "bell=" + (",".join(f for f in BELL_FEATURES if f in bell) or "none"),
               *([f"bellAudio={audio}", f"bellVolume={volume:g}"] if audio else []),

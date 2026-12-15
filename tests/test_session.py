@@ -794,6 +794,47 @@ class Ssh(unittest.TestCase):
             self.assertEqual(font(bad), today, repr(bad))
         self.assertIsNone(session.terminal_font_override("Mo\x00no:11"))  # an environment cannot hold it
 
+    def test_the_terminal_theme_a_front_end_asks_for(self):
+        from unittest import mock
+
+        def theme(value):
+            env = {} if value is None else {"OMAREMOTE_TERMINAL_THEME": value}
+            with mock.patch.dict(os.environ, env), mock.patch.object(session, "default_terminal", return_value="foot"):
+                if value is None:
+                    os.environ.pop("OMAREMOTE_TERMINAL_THEME", None)
+                lines = session.build_ssh_config(self.ssh())
+            return [l for l in lines if l.startswith("theme=")]
+        today = ["theme=" + session.THEME_TERMINAL]
+        with tempfile.TemporaryDirectory() as d:
+            good = os.path.join(d, "breeze.ini")
+            with open(good, "w") as f:
+                f.write("[colors]\nbackground=202020\n")
+            link = os.path.join(d, "link.ini")
+            os.symlink(good, link)
+            fifo = os.path.join(d, "fifo.ini")
+            os.mkfifo(fifo)
+            big = os.path.join(d, "big.ini")
+            with open(big, "wb") as f:
+                f.write(b"#" * (64 * 1024 + 1))
+            edge = os.path.join(d, "edge.ini")
+            with open(edge, "wb") as f:
+                f.write(b"#" * (64 * 1024))
+            locked = os.path.join(d, "locked.ini")
+            with open(locked, "w") as f:
+                f.write("x")
+            os.chmod(locked, 0)
+            self.assertEqual(theme(None), today)
+            self.assertEqual(theme(""), today)
+            self.assertEqual(theme(good), ["theme=" + good])
+            self.assertEqual(theme(edge), ["theme=" + edge])
+            bad = ["breeze.ini", link, d, fifo, big, good + "\nclipboard=1", os.path.join(d, "missing.ini"),
+                   "/" + "x" * 5000]
+            if os.geteuid() != 0:
+                bad.append(locked)
+            for value in bad:
+                self.assertEqual(theme(value), today, repr(value))
+            self.assertIsNone(session.terminal_theme_override("/a\x00b"))
+
     def test_config_lines(self):
         lines = session.build_ssh_config(self.ssh())
         self.assertEqual(lines[:2], ["arg=ssh", "arg=pc.lan"])

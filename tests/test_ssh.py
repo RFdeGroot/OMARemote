@@ -762,6 +762,17 @@ class ColorScheme(unittest.TestCase):
             with self.session(setup, self.theme(d, background, mode)) as (send, got):
                 return got(len(self.DARK), wait=2)
 
+    def test_a_fifo_as_the_theme_does_not_hang(self):
+        # Not read at all: the defaults (Tokyo Night, dark) stay and the session starts.
+        with tempfile.TemporaryDirectory() as d:
+            fifo = os.path.join(d, "foot.ini")
+            os.mkfifo(fifo)
+            with self.session(r"\x1b[?996n", "theme=" + fifo) as (send, got):
+                self.assertIn(self.DARK, got(len(self.DARK), wait=3))
+
+    def test_a_theme_outside_omarchys_folder_sets_the_colours(self):
+        self.assertIn(self.LIGHT, self.heard(r"\x1b[?996n", "f8f8f8"))  # a file in a temporary folder
+
     def test_asked(self):
         self.assertIn(self.DARK, self.heard(r"\x1b[?996n", "101010", "dark"))
         self.assertIn(self.LIGHT, self.heard(r"\x1b[?996n", "101010", "light"))  # the theme says so

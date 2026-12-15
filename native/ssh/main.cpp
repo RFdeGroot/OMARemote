@@ -53,6 +53,7 @@
 #include <xkbcommon/xkbcommon.h>
 
 #include <fcntl.h>
+#include <sstream>
 #include <poll.h>
 #include <pty.h>
 #include <signal.h>
@@ -279,6 +280,40 @@ static GhosttyColorRgb rgb(const QColor& q)
 // selection-*, cursor ("text cursor"), regular0-7 and bright0-7.
 static void report_color_scheme();
 
+// A theme file's text: only a regular file (a FIFO or a device would block or never end), opened
+// without blocking, at most 64 KiB. One over the cap is ignored whole (the caller keeps its
+// defaults, as the backend refuses such a file), not read in part.
+static const size_t kMaxThemeBytes = 64 * 1024;
+
+static std::string read_theme_file(const std::string& path)
+{
+	if (path.empty())
+		return std::string();
+	const int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0)
+		return std::string();
+	std::string text;
+	struct stat st = {};
+	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && size_t(st.st_size) <= kMaxThemeBytes)
+	{
+		char buf[4096];
+		ssize_t n;
+		while ((n = read(fd, buf, sizeof(buf))) > 0)
+		{
+			text.append(buf, size_t(n));
+			if (text.size() > kMaxThemeBytes) // it grew while we read
+			{
+				text.clear();
+				break;
+			}
+		}
+		if (n < 0)
+			text.clear();
+	}
+	close(fd);
+	return text;
+}
+
 static void load_theme()
 {
 	static const char* tokyo[16] = { "1a1b26", "f7768e", "9ece6a", "e0af68", "7aa2f7", "ad8ee6", "449dab", "a9b1d6",
@@ -286,7 +321,7 @@ static void load_theme()
 	Palette p;
 	for (int i = 0; i < 16; i++)
 		p.ansi[i] = hex(tokyo[i]);
-	std::ifstream in(g.themePath);
+	std::istringstream in(read_theme_file(g.themePath));
 	std::string line;
 	while (std::getline(in, line))
 	{
@@ -325,7 +360,8 @@ static void load_theme()
 	}
 	// Omarchy's accent, for search matches: colors.toml in the same theme folder.
 	const size_t slash = g.themePath.rfind('/');
-	std::ifstream colors(slash == std::string::npos ? std::string() : g.themePath.substr(0, slash + 1) + "colors.toml");
+	std::istringstream colors(
+	    read_theme_file(slash == std::string::npos ? std::string() : g.themePath.substr(0, slash + 1) + "colors.toml"));
 	std::string mode;
 	for (std::string l; std::getline(colors, l);)
 	{
