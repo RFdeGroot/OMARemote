@@ -28,6 +28,7 @@ ListView {
     highlightMoveDuration: 0
 
     ScrollHint { flickable: root }
+    WheelScroll { view: root }
 
     // Under group headings when grouped (the model is then sorted by group), in the sidebar's style.
     property bool grouped: false

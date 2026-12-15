@@ -94,6 +94,7 @@ Rectangle {
         boundsBehavior: Flickable.StopAtBounds
 
         ScrollHint { flickable: pane }
+        WheelScroll { view: pane }
 
         Column {
             id: column

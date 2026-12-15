@@ -102,6 +102,7 @@ Rectangle {
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         ScrollHint { flickable: scrollPane }
+        WheelScroll { view: scrollPane }
 
         ColumnLayout {
             id: body

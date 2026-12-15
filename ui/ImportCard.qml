@@ -126,6 +126,7 @@ FocusScope {
 
             ListView {
                 id: list
+                WheelScroll { view: list }
                 Layout.fillWidth: true
                 Layout.preferredHeight: Math.min(contentHeight, root.height * 0.55)
                 clip: true

@@ -247,6 +247,7 @@ Rectangle {
             clip: true
             boundsBehavior: Flickable.StopAtBounds
             ScrollHint { flickable: flick }
+            WheelScroll { view: flick }
 
             ColumnLayout {
                 id: form

@@ -165,6 +165,7 @@ FocusScope {
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
                 ScrollHint { flickable: scrollPane }
+                WheelScroll { view: scrollPane }
 
                 RowLayout {
                     id: grid

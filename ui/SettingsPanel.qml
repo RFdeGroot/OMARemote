@@ -163,6 +163,7 @@ FocusScope {
                     clip: true
                     boundsBehavior: Flickable.StopAtBounds
                     ScrollHint { flickable: pane }
+                    WheelScroll { view: pane }
 
                     ColumnLayout {
                         id: form

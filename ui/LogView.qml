@@ -129,6 +129,7 @@ Rectangle {
 
         ListView {
             id: view
+            WheelScroll { view: view }
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true
