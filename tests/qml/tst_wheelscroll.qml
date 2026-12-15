@@ -32,6 +32,19 @@ Item {
         WheelScroll { id: shortWheel; view: shortList }
     }
 
+    // A list whose model can shrink.
+    ListView {
+        id: shrinkList
+        x: 360
+        y: 20
+        width: 30
+        height: 200
+        property int count: 100
+        model: count
+        delegate: Rectangle { width: 30; height: 20; color: "gray" }
+        WheelScroll { id: shrinkWheel; view: shrinkList }
+    }
+
     // An inner pane inside an outer one: only the inner takes the event.
     Flickable {
         id: outer
@@ -115,8 +128,8 @@ Item {
             compare(list.contentY, list.contentHeight - list.height)
             verify(!wheel.gliding)
             compare(wheel.glideVelocity, 0)
-            wheel.startGlide(20000)
             list.contentY = 5
+            wheel.startGlide(20000)
             wheel.glideStep(0.008)
             compare(list.contentY, 0)
             verify(!wheel.gliding)
@@ -245,6 +258,80 @@ Item {
             list.contentY = 0
             mouseWheel(list, 75, 199, 0, -120)
             tryCompare(list, "contentY", 100)
+        }
+
+        // A gesture without ScrollBegin (it starts at ScrollUpdate, ends with an empty ScrollEnd)
+        // during a glide still boosts, and the view rounding contentY by itself does not stop it.
+        function test_gesture_without_begin_during_a_glide_boosts() {
+            list.contentY = 0
+            for (let i = 0; i < 6; ++i)
+                wheel.scrollBy(-20.4, i * 10)
+            verify(wheel.endGesture(50))
+            verify(wheel.gliding)
+            const first = wheel.glideVelocity
+            list.contentY = Math.round(list.contentY)   // the view's own, later rounding
+            verify(wheel.gliding)
+            const mid = list.contentY
+            for (let i = 0; i < 6; ++i)
+                wheel.scrollBy(-20.4, 1000 + i * 10)
+            verify(!wheel.gliding)
+            verify(list.contentY > mid + 100)
+            verify(wheel.endGesture(1050))
+            verify(wheel.glideVelocity < first - 500)
+            list.contentY = Math.round(list.contentY)
+            verify(wheel.gliding)
+            wheel.stopGlide()
+        }
+
+        function test_sub_pixel_rounding_does_not_stop_a_glide() {
+            list.contentY = 500
+            wheel.startGlide(-2000)
+            wheel.glideStep(0.008)
+            verify(wheel.gliding)
+            list.contentY = list.contentY + 0.4
+            verify(wheel.gliding)
+            wheel.glideStep(0.008)
+            verify(wheel.gliding)
+            wheel.stopGlide()
+        }
+
+        // An outside write to contentY (keyboard jump, positionViewAtIndex, a reset) wins over a
+        // running glide or wheel animation.
+        function test_outside_write_stops_a_glide() {
+            list.contentY = 500
+            wheel.startGlide(-2000)
+            wheel.glideStep(0.008)
+            verify(wheel.gliding)
+            list.contentY = 40
+            verify(!wheel.gliding)
+            wheel.glideStep(0.008)
+            compare(list.contentY, 40)
+            wait(100)
+            compare(list.contentY, 40)
+        }
+
+        function test_position_view_at_index_stops_a_wheel_animation() {
+            wheel.wheelNotch(-1)
+            wheel.wheelNotch(-1)
+            list.positionViewAtIndex(50, ListView.Beginning)
+            const there = list.contentY
+            compare(there, 1000)
+            wait(300)
+            compare(list.contentY, there)
+            // The accumulated target is gone: the next notch starts from where the view is.
+            wheel.wheelNotch(-1)
+            tryCompare(list, "contentY", there + 100)
+        }
+
+        function test_content_shrinking_mid_wheel_animation_ends_at_the_new_max() {
+            shrinkList.contentY = 0
+            shrinkWheel.wheelNotch(-10)
+            wait(40)
+            shrinkList.count = 15
+            const max = shrinkList.contentHeight - shrinkList.height
+            tryCompare(shrinkWheel.wheelAnim, "running", false)
+            verify(shrinkList.contentY <= max, "contentY " + shrinkList.contentY + " max " + max)
+            shrinkList.count = 100
         }
 
         function test_inner_pane_takes_the_event_alone() {

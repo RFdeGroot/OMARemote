@@ -9,8 +9,9 @@ import QtQuick
 // exponentially, like Chrome's, with a long soft tail. A new flick in the same direction while it
 // still glides adds to its speed. A wheel notch (120) moves a hundred pixels, the same as
 // Lockgroove, animated; notches in quick succession add up. The handler takes the event, so an
-// inner pane scrolls alone, and a pane at its end does not pass it on. Not for the session view:
-// its wheel goes to the remote session.
+// inner pane scrolls alone, and a pane at its end does not pass it on. A write to contentY from
+// outside (keyboard scrolling, positionViewAtIndex, a reset) stops the glide and the wheel
+// animation. Not for the session view: its wheel goes to the remote session.
 WheelHandler {
     id: handler
     required property Flickable view
@@ -37,10 +38,23 @@ WheelHandler {
     // The speed of a glide that a new gesture interrupted, for the boost at that gesture's lift.
     property real carryVelocity: 0
     property real wheelTarget: 0
+    // The value the wheel animation is at; each step is clamped to the current bounds and written.
+    property real wheelY: 0
+    // The last contentY this handler wrote: another value in contentYChanged came from outside.
+    property real lastWritten: NaN
+    // True while writeY assigns contentY: the changes it causes are ours (a view may round it).
+    property bool writing: false
+    // The position the glide computes from: a view may round contentY, which would eat slow steps.
+    property real exactY: 0
+
+    onWheelYChanged: {
+        if (wheelAnim.running)
+            writeY(clampY(wheelY))
+    }
 
     readonly property NumberAnimation wheelAnim: NumberAnimation {
-        target: handler.view
-        property: "contentY"
+        target: handler
+        property: "wheelY"
         duration: handler.wheelMs
         easing.type: Easing.OutCubic
     }
@@ -58,6 +72,28 @@ WheelHandler {
                 handler.stopGlide()
             }
         }
+        function onContentYChanged() {
+            if (handler.writing || handler.view.contentY === handler.lastWritten)
+                return
+            // A view may round the fractional contentY we wrote, later and on its own (a touchpad
+            // log: 2034.2 -> 2034 right after the lift). Under a pixel is that, not an outside write.
+            if (Math.abs(handler.view.contentY - handler.lastWritten) < 1) {
+                handler.lastWritten = handler.view.contentY
+                return
+            }
+            handler.wheelAnim.stop()
+            handler.wheelTarget = handler.view.contentY
+            handler.carryVelocity = 0
+            handler.stopGlide()
+        }
+    }
+
+    function writeY(y) {
+        writing = true
+        view.contentY = y
+        writing = false
+        lastWritten = view.contentY
+        exactY = y
     }
 
     function clampY(y) {
@@ -76,6 +112,7 @@ WheelHandler {
 
     // Starts a glide with speed v (px/s, flick's sign).
     function startGlide(v) {
+        exactY = view.contentY
         glideVelocity = v
         gliding = true
     }
@@ -86,10 +123,10 @@ WheelHandler {
         if (!gliding)
             return
         const v = glideVelocity * Math.exp(-dt / glideTau)
-        const want = view.contentY - v * dt
+        const want = exactY - v * dt
         const y = clampY(want)
         glideVelocity = v
-        view.contentY = y
+        writeY(y)
         if (Math.abs(v) < glideStopVelocity || y !== want)
             stopGlide()
     }
@@ -117,7 +154,7 @@ WheelHandler {
         wheelAnim.stop()
         view.cancelFlick()
         interruptGlide()
-        view.contentY = clampY(view.contentY - pixelDeltaY)
+        writeY(clampY(view.contentY - pixelDeltaY))
         const keep = samples.filter(s => t - s.t <= historyMs)
         keep.push({ t: t, dy: pixelDeltaY })
         samples = keep
@@ -170,6 +207,7 @@ WheelHandler {
         wheelTarget = to
         if (to === view.contentY)
             return true
+        wheelY = view.contentY
         wheelAnim.from = view.contentY
         wheelAnim.to = to
         wheelAnim.start()
