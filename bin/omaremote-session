@@ -161,6 +161,7 @@ DEFAULTS = {
     "hotkey": "",            # the Hyprland shortcut of a hotkey window ("SUPER + ALT + W"), this system's
     "vncScaling": "fit",     # fit | native | resize
     "vncQuality": "auto",    # auto | high | low
+    "vncRegion": "",         # WxH+X+Y: only that part of the remote desktop (one screen of a Mac); empty: all of it
     "viewOnly": False,
     "notThisComputer": "",   # Gliff: "host:port" said to be another computer (a clone with this one's ssh host
                              # keys); counts only while the connection still goes there; this system's only
@@ -493,7 +494,7 @@ FIELD_LIMITS = {"name": "name", "group": "name", "host": "host", "gateway": "hos
                 "username": "user", "gatewayUser": "user", "domain": "domain",
                 "gatewayDomain": "domain", "kdc": "hostList", "sshArgs": "args", "extraArgs": "args",
                 "sshKey": "path", "hotkey": "shortcut", "width": "size", "height": "size",
-                "gliffOutput": "standard", "gliffServer": "path"}
+                "gliffOutput": "standard", "gliffServer": "path", "vncRegion": "standard"}
 
 
 # One connection or group, with every key it holds (unknown ones too), at most this much JSON; and
@@ -4265,6 +4266,24 @@ def build_args(conn, password=None, auto_scale=100, tab=None, gateway_password=N
     return check_lines(args)
 
 
+# A VNC region: WxH+X+Y in the remote desktop's pixels, a side of 1 to 8192 (kMaxFrameSide), an offset
+# up to 65535 (RFB's own limit). ui/Editor.qml checks the same.
+VNC_REGION_RE = re.compile(r"([0-9]{1,5})x([0-9]{1,5})\+([0-9]{1,5})\+([0-9]{1,5})")
+
+
+def vnc_region(text):
+    """A region as omaremote-vnc takes it, normalised ("1920x1080+0+0"); "" for none. ValueError for
+    one that is not WxH+X+Y within the bounds."""
+    text = (text or "").strip()
+    if not text:
+        return ""
+    m = VNC_REGION_RE.fullmatch(text)
+    w, h, x, y = (int(v) for v in m.groups()) if m else (0, 0, 0, 0)
+    if not (1 <= w <= 8192 and 1 <= h <= 8192 and x <= 65535 and y <= 65535):
+        raise ValueError(f"the region {text!r} is not WxH+X+Y (1920x1080+0+0)")
+    return f"{w}x{h}+{x}+{y}"
+
+
 def build_vnc_config(conn, password=None):
     """Settings for omaremote-vnc, as key=value lines (fed on stdin)."""
     c = dict(DEFAULTS, **conn)
@@ -4277,6 +4296,9 @@ def build_vnc_config(conn, password=None):
              f"quality={c['vncQuality'] if c['vncQuality'] in ('auto', 'high', 'low') else 'auto'}",
              f"viewOnly={1 if c['viewOnly'] else 0}",
              f"clipboard={0 if c['clipboard'] is False else 1}"]
+    region = vnc_region(c["vncRegion"])
+    if region:
+        lines.append(f"region={region}")
     if c["username"]:
         lines.append(f"username={c['username']}")
     if password:

@@ -5,7 +5,9 @@
 //
 // Settings arrive as key=value lines on stdin, so the password never shows in the process list:
 //   host, port, username, password, viewOnly (0/1), quality (auto|high|low),
-//   scaling (fit|native|resize: resize asks the server to follow the tab's size)
+//   scaling (fit|native|resize: resize asks the server to follow the tab's size),
+//   region (WxH+X+Y: show only that part of the remote desktop, such as one screen of a Mac,
+//   which sends all its screens as one desktop)
 
 #include "../common/link.hpp"
 
@@ -61,6 +63,13 @@ struct Session
 	// got_update widens what changed into the shared 32-bit frame.
 	bool colour16 = false;
 	std::vector<uint16_t> pixels16;
+	// region=WxH+X+Y, as asked for (regionW 0: none). The part shown is that, cut to the desktop:
+	// the frame is cropW x cropH, from cropX, cropY of the desktop. Cropped, libvncclient decodes the
+	// whole desktop into `full` and got_update copies the shown part into the frame.
+	uint32_t regionW = 0, regionH = 0, regionX = 0, regionY = 0;
+	int cropX = 0, cropY = 0;
+	bool cropped = false;
+	std::vector<uint8_t> full;
 
 	// Once a second, while the picture changes: what it costs (see log_stats).
 	uint64_t statAt = 0, statUpdates = 0, statPixels = 0, statBox = 0, statHandleUs = 0, statBytesAt = 0;
@@ -141,13 +150,50 @@ static void client_err(const char* fmt, ...)
 
 // ---------------------------------------------------------------- framebuffer and screen
 
+// The part of a width x height desktop to show: the region, cut to the desktop; all of it without a
+// region, or when the region lies outside the desktop (the server's screens changed).
+static void pick_crop(int width, int height, int& x, int& y, int& w, int& h)
+{
+	x = y = 0;
+	w = width;
+	h = height;
+	if (!g.regionW)
+		return;
+	const int64_t x0 = g.regionX, y0 = g.regionY;
+	const int64_t x1 = std::min<int64_t>(x0 + g.regionW, width), y1 = std::min<int64_t>(y0 + g.regionH, height);
+	if (x1 <= x0 || y1 <= y0)
+	{
+		log("region %ux%u+%u+%u lies outside the %dx%d desktop: showing all of it", g.regionW, g.regionH, g.regionX,
+		    g.regionY, width, height);
+		return;
+	}
+	x = int(x0);
+	y = int(y0);
+	w = int(x1 - x0);
+	h = int(y1 - y0);
+}
+
 static rfbBool malloc_framebuffer(rfbClient* client)
 {
+	// The whole desktop is decoded, region or not: it meets the same bound as a frame, before
+	// libvncclient writes into anything sized from it.
+	if (client->width <= 0 || client->height <= 0 || uint32_t(client->width) > oma::kMaxFrameSide ||
+	    uint32_t(client->height) > oma::kMaxFrameSide)
+	{
+		log("a %dx%d desktop is larger than OMARemote shows (%u a side at most)", client->width, client->height,
+		    oma::kMaxFrameSide);
+		return FALSE;
+	}
+	int cx, cy, cw, ch;
+	pick_crop(client->width, client->height, cx, cy, cw, ch);
 	oma::Framebuffer old = g.frame;
-	oma::Framebuffer fb = oma::fb_alloc(uint32_t(client->width), uint32_t(client->height));
+	oma::Framebuffer fb = oma::fb_alloc(uint32_t(cw), uint32_t(ch));
 	if (!fb.data)
 		return FALSE;
 	g.frame = fb;
+	g.cropX = cx;
+	g.cropY = cy;
+	g.cropped = cw != client->width || ch != client->height;
 	if (g.colour16)
 	{
 		// Called before libvncclient tells the server the pixel format (SetFormatAndEncodings).
@@ -164,9 +210,19 @@ static rfbBool malloc_framebuffer(rfbClient* client)
 		g.pixels16.assign(size_t(client->width) * size_t(client->height), 0);
 		client->frameBuffer = reinterpret_cast<uint8_t*>(g.pixels16.data());
 	}
+	else if (g.cropped)
+	{
+		g.full.assign(size_t(client->width) * size_t(client->height) * 4, 0);
+		client->frameBuffer = g.full.data();
+	}
 	else
+	{
+		std::vector<uint8_t>().swap(g.full);
 		client->frameBuffer = fb.data;
+	}
 	log("desktop is %dx%d%s", client->width, client->height, g.colour16 ? ", 16-bit colour" : "");
+	if (g.cropped)
+		log("showing %dx%d+%d+%d of it", cw, ch, cx, cy);
 	if (g.connected)
 		g.link.sendFrame(g.frame);
 	// The UI keeps its own mapping of the old one until it maps the new.
@@ -175,31 +231,42 @@ static rfbBool malloc_framebuffer(rfbClient* client)
 	return TRUE;
 }
 
-static void got_update(rfbClient*, int x, int y, int w, int h)
+static void got_update(rfbClient* client, int x, int y, int w, int h)
 {
 	g.statPixels += uint64_t(w) * uint64_t(h);
-	if (g.colour16)
+	// The changed part that is shown, in desktop coordinates; without a crop, all of it.
+	const int x0 = std::max(x, g.cropX), y0 = std::max(y, g.cropY);
+	const int x1 = std::min(x + w, g.cropX + int(g.frame.width)), y1 = std::min(y + h, g.cropY + int(g.frame.height));
+	if (x1 <= x0 || y1 <= y0)
+		return;
+	for (int row = y0; row < y1; ++row)
 	{
-		// RGB565 to the frame's B G R X, the low bits filled from the high ones (31 -> 255).
-		for (int row = y; row < y + h; ++row)
+		const size_t src = size_t(row) * size_t(client->width) + size_t(x0);
+		uint8_t* dst = g.frame.data + size_t(row - g.cropY) * g.frame.stride + size_t(x0 - g.cropX) * 4;
+		if (g.colour16)
 		{
-			const uint16_t* src = &g.pixels16[size_t(row) * size_t(g.frame.width) + size_t(x)];
-			uint8_t* dst = g.frame.data + size_t(row) * g.frame.stride + size_t(x) * 4;
-			for (int col = 0; col < w; ++col, dst += 4)
+			// RGB565 to the frame's B G R X, the low bits filled from the high ones (31 -> 255).
+			const uint16_t* in = &g.pixels16[src];
+			for (int col = 0; col < x1 - x0; ++col, dst += 4)
 			{
-				const unsigned p = src[col], r = p >> 11, gr = (p >> 5) & 63, b = p & 31;
+				const unsigned p = in[col], r = p >> 11, gr = (p >> 5) & 63, b = p & 31;
 				dst[0] = uint8_t(b << 3 | b >> 2);
 				dst[1] = uint8_t(gr << 2 | gr >> 4);
 				dst[2] = uint8_t(r << 3 | r >> 2);
 				dst[3] = 0xff;
 			}
+			continue;
 		}
-	}
-	else
+		if (g.cropped)
+			memcpy(dst, &g.full[src * 4], size_t(x1 - x0) * 4);
 		// RFB's fourth byte is padding, not alpha. Qt RGB32 requires opaque alpha.
-		for (int row = y; row < y + h; ++row)
-			for (int col = x; col < x + w; ++col)
-				g.frame.data[size_t(row) * g.frame.stride + size_t(col) * 4 + 3] = 0xff;
+		for (int col = 0; col < x1 - x0; ++col)
+			dst[size_t(col) * 4 + 3] = 0xff;
+	}
+	x = x0 - g.cropX;
+	y = y0 - g.cropY;
+	w = x1 - x0;
+	h = y1 - y0;
 	if (!g.dirty)
 	{
 		g.dx0 = x;
@@ -430,10 +497,11 @@ static void log_stats()
 // ---------------------------------------------------------------- resize
 
 // With scaling=resize, asks the server to make its desktop the tab's size (ExtendedDesktopSize).
-// Spaced a second apart; servers that do not support it ignore the request.
+// Spaced a second apart; servers that do not support it ignore the request. Not with a region: it is
+// a part of the desktop as it is, which a resize would move.
 static void flush_resize()
 {
-	if (!g.connected || g.get("scaling") != "resize" || g.wantW == 0)
+	if (!g.connected || g.get("scaling") != "resize" || g.wantW == 0 || g.regionW)
 		return;
 	const uint32_t w = std::max<uint32_t>(320, std::min<uint32_t>(8192, g.wantW));
 	const uint32_t h = std::max<uint32_t>(200, std::min<uint32_t>(8192, g.wantH));
@@ -448,15 +516,18 @@ static void flush_resize()
 
 // ---------------------------------------------------------------- input
 
-static void send_pointer(int x, int y)
+// A point on the frame, on the desktop: kept on the part shown, so the pointer stays on that screen.
+static void send_pointer(int x, int y, int buttons)
 {
-	SendPointerEvent(g.client, std::max(0, x), std::max(0, y), g.buttons);
+	const int fx = std::clamp(x, 0, std::max(0, int(g.frame.width) - 1));
+	const int fy = std::clamp(y, 0, std::max(0, int(g.frame.height) - 1));
+	SendPointerEvent(g.client, fx + g.cropX, fy + g.cropY, buttons);
 }
 
 static void click(int mask, int x, int y)
 {
-	SendPointerEvent(g.client, x, y, g.buttons | mask);
-	SendPointerEvent(g.client, x, y, g.buttons);
+	send_pointer(x, y, g.buttons | mask);
+	send_pointer(x, y, g.buttons);
 }
 
 static void handle_line(const std::string& line)
@@ -480,7 +551,7 @@ static void handle_line(const std::string& line)
 		flush_resize();
 	}
 	else if (cmd == "mouse" && input)
-		send_pointer(int(num(1)), int(num(2)));
+		send_pointer(int(num(1)), int(num(2)), g.buttons);
 	else if (cmd == "button" && input && w.size() >= 5)
 	{
 		// UI numbering: 1 left, 2 right, 3 middle, 4 back, 5 forward. RFB bits 0 1 2: left middle right.
@@ -492,7 +563,7 @@ static void handle_line(const std::string& line)
 				g.buttons |= masks[b];
 			else
 				g.buttons &= ~masks[b];
-			send_pointer(int(num(3)), int(num(4)));
+			send_pointer(int(num(3)), int(num(4)), g.buttons);
 		}
 	}
 	else if (cmd == "wheel" && input && w.size() >= 5)
@@ -622,6 +693,23 @@ int main()
 		const size_t eq = line.find('=');
 		if (eq != std::string::npos)
 			g.cfg[line.substr(0, eq)] = line.substr(eq + 1);
+	}
+	// region=WxH+X+Y; anything else is no region.
+	const std::string region = g.get("region");
+	if (!region.empty())
+	{
+		unsigned rw = 0, rh = 0, rx = 0, ry = 0;
+		int end = 0;
+		if (sscanf(region.c_str(), "%ux%u+%u+%u%n", &rw, &rh, &rx, &ry, &end) == 4 && size_t(end) == region.size() &&
+		    rw > 0 && rh > 0 && rw <= oma::kMaxFrameSide && rh <= oma::kMaxFrameSide && rx <= 65535 && ry <= 65535)
+		{
+			g.regionW = rw;
+			g.regionH = rh;
+			g.regionX = rx;
+			g.regionY = ry;
+		}
+		else
+			log("region %s is not WxH+X+Y: showing the whole desktop", region.c_str());
 	}
 	signal(SIGTERM, on_signal);
 	signal(SIGINT, on_signal);
