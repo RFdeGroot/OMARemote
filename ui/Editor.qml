@@ -450,7 +450,7 @@ Rectangle {
                 FormRow {
                     label: "Screen name"
                     visible: root.isGliff && root.d.gliffScreen !== "private"
-                    help: "Which remote screen to mirror; empty: the focused one"
+                    help: "Which remote screen to mirror; empty: the focused one, or a private screen when the remote has no monitor (Gliff 0.5.1 or newer)"
                     Input {
                         maximumLength: Limits.standard
                         placeholderText: "focused screen  (DP-1, HDMI-A-1)"

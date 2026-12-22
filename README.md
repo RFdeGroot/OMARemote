@@ -568,7 +568,8 @@ accept ssh from yours, as for an SSH connection.
   fingerprint (*Trust* adds it to `~/.ssh/known_hosts`, as answering yes in a terminal does). A host
   key that has changed is refused, as ssh refuses it, with how to clear the old one if expected.
 - **Screen**: *Mirror* shows a remote screen as it is (*Screen name*, or empty for the focused
-  one); *Private screen* gives the tab a screen of its own on the remote that follows the tab's size
+  one; with Gliff 0.5.1 or newer on the remote, empty gives a private screen when the remote has no
+  monitor to mirror, such as a desktop with every display unplugged); *Private screen* gives the tab a screen of its own on the remote that follows the tab's size
   and scale, and goes away when you disconnect.
 - **Sharp text**: with VA-API here and a GPU-encoding remote, the picture is 4:4:4 (two H.264
   streams recombined, as Gliff does); *Colour* can ask *Low bandwidth* (4:2:0) or *Full 4:4:4*.
@@ -602,7 +603,8 @@ accept ssh from yours, as for an SSH connection.
   `hyprmoncfgd`) or another monitor profile plugin, can treat a *Private screen* as an unknown
   display and change it (hyprmoncfg sets it to 1920x1080) right after it appears; gliff-server then
   stalls and the picture stops. This is between Gliff and that tool: Gliff's own client has the same
-  problem. *Mirror* is not affected. Until it is fixed, use *Mirror*, or stop the tool on the remote
+  problem. *Mirror* is not affected, except with an empty *Screen name* on a remote without a
+  monitor, which gets a private screen (above). Until it is fixed, use *Mirror*, or stop the tool on the remote
   while you connect (for hyprmoncfg: `systemctl --user stop hyprmoncfgd`). A stalled gliff-server
   that is stopped can leave its screen (`gliff-<number>`) behind on the remote:
   `hyprctl output remove gliff-<number>` takes it away.
