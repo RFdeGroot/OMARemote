@@ -22,6 +22,8 @@ https://github.com/user-attachments/assets/fe9e0a48-631e-47a8-b5b3-4f7ddcde6d3f
 - **Keyboard-driven**, with a keymap sheet on `?`; the mouse works everywhere too.
 - Passwords optional, in your keyring; sessions in their own or hotkey window run on when you close
   OMARemote, and an update brings your tabs back.
+- **An icon in your colours**: with Omarchy's Papercraft or Arcade icon set the app icon follows the
+  theme; an icon or icon template you changed yourself stays as it is.
 
 ## Screenshots
 
@@ -168,8 +170,8 @@ libghostty-vt 1.0.1, each checked against its sha256 in `native/ghostty-vt/build
 the library once, in about two minutes. It is linked in: nothing extra to install.
 
 `./install.sh --install-deps` installs the missing packages with pacman (it asks first),
-`./install.sh --check` only checks, and `./install.sh --uninstall` removes the links (your
-connections stay in `~/.config/omaremote`).
+`./install.sh --check` only checks, and `./install.sh --uninstall` removes the links and the icon
+templates you did not change (your connections stay in `~/.config/omaremote`).
 
 ## Use
 

@@ -13,8 +13,26 @@ apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 icons="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
 mode="${1:-install}"
 
+# The fallback icon, only where nothing is or our own link is: Omarchy links the icon drawn in the
+# theme's colours there (omaremote-session omarchy-icons), and a user may have put their own.
+link_icon() { # <checkout> <icons folder>
+  local file=share/icons/hicolor/scalable/apps/omaremote.svg link="$2/omaremote.svg" target real
+  real="$(cd -P "$1" && pwd)"
+  if [[ -L $link ]]; then
+    target="$(readlink "$link")"
+    # Ours: this checkout's, or a dangling one of a checkout that has moved.
+    [[ $target == "$1/$file" || $target == "$real/$file" || (! -e $link && $target == */"$file") ]] || return 0
+  elif [[ -e $link ]]; then
+    return 0
+  fi
+  ln -sfn "$real/$file" "$link"
+}
+
 if [[ $mode == --uninstall ]]; then
-  rm -f "$bin/omaremote" "$bin/omaremote-session" "$apps/omaremote.desktop" "$icons/omaremote.svg"
+  # The templates still as OMARemote wrote them go too; an edited one stays.
+  python3 "$src/bin/omaremote-session" omarchy-icons --remove || true
+  rm -f "$bin/omaremote" "$bin/omaremote-session" "$apps/omaremote.desktop"
+  [[ ! -L $icons/omaremote.svg ]] || rm -f "$icons/omaremote.svg"
   echo "Removed. Saved connections stay in ~/.config/omaremote."
   exit 0
 fi
@@ -132,5 +150,5 @@ mkdir -p "$bin" "$apps" "$icons"
 ln -sfn "$src/bin/omaremote" "$bin/omaremote"
 ln -sfn "$src/bin/omaremote-session" "$bin/omaremote-session"
 ln -sfn "$src/share/applications/omaremote.desktop" "$apps/omaremote.desktop"
-ln -sfn "$src/share/icons/hicolor/scalable/apps/omaremote.svg" "$icons/omaremote.svg"
+link_icon "$src" "$icons"
 echo "Installed. Launch 'OMARemote' from the app launcher, or run: omaremote"

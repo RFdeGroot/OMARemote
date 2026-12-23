@@ -48,6 +48,9 @@ so closing the window never closes a remote desktop.
   omaremote-session watch-folder <dir>   print each *.omaremote.json that arrives or changes there
   omaremote-session ssh-keys             keys in ~/.ssh (files, and agent keys by their .pub), JSON
   omaremote-session ssh-config           write ~/.ssh/omaremote.conf for SSH connections with a key
+  omaremote-session icon-mark            the highlight Omarchy draws app icons with in this theme ("#bb9af7")
+  omaremote-session omarchy-icons [--remove]   the icon's templates for Omarchy's icon sets
+                                         (~/.config/omarchy/icons); --remove takes our own away again
   omaremote-session pick folder|open|save|key|import|1remote [--title T] [--current PATH] [--name NAME]
                                          the desktop's file chooser (portal); prints {"path"}, "" if cancelled
 """
@@ -1582,8 +1585,8 @@ ANSWER_LIMITS.update({"read": RESOLVED_MAX + (16 << 20), "store": 1 << 20, "list
                       "ssh-config": 1 << 20, "pick": 1 << 20, "browse": 64 << 10, "unmount": 64 << 10,
                       "restart-gvfs": 64 << 10, "paths": 64 << 10, "update-check": 64 << 10,
                       "plugin-check": 64 << 10, "monitor-scale": 4 << 10, "close-key": 4 << 10, "terminal-glass": 4 << 10,
-                      "system-name": 4 << 10})
-ANSWER_PLAIN = ("monitor-scale", "close-key", "system-name")
+                      "system-name": 4 << 10, "icon-mark": 4 << 10})
+ANSWER_PLAIN = ("monitor-scale", "close-key", "system-name", "icon-mark")
 ANSWER_TOO_LARGE = 3
 
 
@@ -3092,9 +3095,10 @@ def toggle_fullscreen():
 HYPRCTL_MAX_BYTES = 8 << 20
 
 
-def capped_output(cmd, limit, timeout):
+def capped_output(cmd, limit, timeout, check=False):
     """cmd's stdout as text, read as it comes: more than limit bytes raises ValueError, more than
-    timeout seconds subprocess.TimeoutExpired; either way the program is killed."""
+    timeout seconds subprocess.TimeoutExpired; either way the program is killed. check: an exit
+    status other than 0 raises subprocess.CalledProcessError."""
     import select
     deadline = time.monotonic() + timeout
     with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as p:
@@ -3115,6 +3119,8 @@ def capped_output(cmd, limit, timeout):
         except BaseException:
             p.kill()
             raise
+    if check and p.returncode:
+        raise subprocess.CalledProcessError(p.returncode, cmd)
     return b"".join(chunks).decode("utf-8", "replace")
 
 
@@ -3860,6 +3866,207 @@ def write_private(path, text):
         except OSError:
             pass
         raise
+
+
+# ---------------------------------------------------------------- Omarchy icon sets
+#
+# Omarchy draws <name>.svg.tpl of the icon set in use (~/.config/omarchy/icons/<set>, over its
+# built-in one) in the theme's colours, and links the result over the packaged icon, but only where
+# nothing is at the link's place (omarchy-theme-set-icons). OMARemote puts its templates there for
+# two sets, and only ever replaces or removes a copy it wrote itself.
+
+OMARCHY_ICON_SETS = ("papercraft", "arcade")
+OMARCHY_ICON_TEMPLATE = "omaremote.svg.tpl"
+OMARCHY_ICON_STATE = os.path.join(CONFIG_DIR, "omarchy-icons.json")  # hashes of what was written; redraw
+OMARCHY_ICON_MAX = 64 << 10
+OMARCHY_TIMEOUT = 10
+
+
+# As omarchy-theme-set-templates derives the icon colours; a fixed text, nothing is put into it.
+ICON_PALETTE = ("{ omarchy-theme-color --all; omarchy-theme-color --raw | sed 's/^/raw_/'; }"
+                " | omarchy-theme-icon-palette")
+
+
+def icon_mark():
+    """icon_mark of the theme in use, the icon's arrow, for the mark in the window; "" when this
+    Omarchy has no icon palette or cannot read the theme."""
+    try:
+        roles = capped_output(["bash", "-c", ICON_PALETTE], 64 << 10, OMARCHY_TIMEOUT)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+    m = re.search(r"^icon_mark\t(#[0-9A-Fa-f]{6})$", roles, re.M)
+    return m[1] if m else ""
+
+
+def _icon_templates():
+    """{set: bytes} of our templates: a checkout's, else the installed ones."""
+    for base in (os.path.join(os.path.dirname(HERE), "share", "omarchy-icons"), "/usr/share/omaremote/omarchy-icons"):
+        found = {}
+        for name in OMARCHY_ICON_SETS:
+            try:
+                found[name] = read_bounded(os.path.join(base, name, OMARCHY_ICON_TEMPLATE), limit=OMARCHY_ICON_MAX)
+            except (OSError, ValueError):
+                pass
+        if found:
+            return found
+    return {}
+
+
+def _icon_dest(name):
+    return os.path.expanduser(os.path.join("~/.config/omarchy/icons", name, OMARCHY_ICON_TEMPLATE))
+
+
+def _icon_there(path):
+    """The bytes of the file at a template's place; None when nothing is there. ValueError for what
+    is the user's whatever it holds: a symlink (also dangling), a FIFO, a folder, a huge file."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("not an ordinary file")
+    return read_bounded(path, follow=False, limit=OMARCHY_ICON_MAX)
+
+
+def _icon_state():
+    try:
+        state = read_json_file(OMARCHY_ICON_STATE, follow=False, limit=OMARCHY_ICON_MAX)
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def _checkout_icon_link():
+    """(link, target) of the icon install.sh links from a checkout; None for a package install."""
+    root = os.path.dirname(HERE)
+    if not os.path.isdir(os.path.join(root, "ui")):
+        return None
+    data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    icon = os.path.join("icons", "hicolor", "scalable", "apps", APP + ".svg")
+    return os.path.join(data, icon), os.path.join(root, "share", icon)
+
+
+def _links_to(link, target):
+    try:
+        return os.readlink(link) == target
+    except OSError:
+        return False
+
+
+def _icon_set(omarchy):
+    """The icon set in use, as `omarchy icons current` names it ("Papercraft")."""
+    return capped_output([omarchy, "icons", "current"], 4096, OMARCHY_TIMEOUT, check=True).strip()
+
+
+def _set_id(name):
+    return name.lower().replace(" ", "-")
+
+
+def _redraw_icons(omarchy):
+    """Has Omarchy draw the set in use again. True when it answered, also with an error (asking
+    again would get the same); False when it did not get that far, so the next start tries again."""
+    try:
+        current = _icon_set(omarchy)
+        if current:
+            subprocess.run([omarchy, "icons", "set", current], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=OMARCHY_TIMEOUT, check=True)
+    except subprocess.CalledProcessError as e:
+        return e.returncode > 0  # below 0: killed
+    except (ValueError, subprocess.TimeoutExpired):
+        return False
+    return True
+
+
+def _install_omarchy_icons(omarchy):
+    state = _icon_state()
+    saved = dict(state)
+
+    def save():
+        if state != saved:
+            write_private(OMARCHY_ICON_STATE, json.dumps(state))
+            saved.clear()
+            saved.update(state)
+
+    for name, want in _icon_templates().items():
+        dest = _icon_dest(name)
+        try:
+            have = _icon_there(dest)
+            if have != want:
+                # Only a copy OMARemote wrote before may be replaced; anything else is the user's.
+                if have is not None and state.get(name) != hashlib.sha256(have).hexdigest():
+                    continue
+                # Kept until the redraw has run, so a run that is cut off redraws at the next start.
+                state["redraw"] = True
+                save()
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                write_private(dest, want)
+            state[name] = hashlib.sha256(want).hexdigest()
+        except (OSError, ValueError):
+            continue
+    # A checkout's install.sh links the fallback icon where Omarchy wants its link: in the way.
+    blocked = _checkout_icon_link()
+    if blocked and _links_to(*blocked):
+        try:
+            current = _set_id(_icon_set(omarchy))
+        except (ValueError, subprocess.SubprocessError):
+            current = ""
+        drawn = os.path.expanduser("~/.local/state/omarchy/current/icons/" + APP + ".svg")
+        # "unlinked": a set that was redrawn and linked nothing. Not again until it has drawn us.
+        if current in OMARCHY_ICON_SETS and (state.get("redraw") or state.get("unlinked") != current or os.path.exists(drawn)):
+            state.update(redraw=True, relink=current)
+            save()
+            os.unlink(blocked[0])
+    save()
+
+    if state.get("redraw") and _redraw_icons(omarchy):
+        del state["redraw"]
+    # Our link was taken away (also by a run that was cut off): back when Omarchy put none there.
+    relink = state.pop("relink", None)
+    if relink and blocked:
+        link, target = blocked
+        if os.path.lexists(link):
+            state.pop("unlinked", None)
+        else:
+            os.symlink(target, link)
+            if not state.get("redraw"):
+                state["unlinked"] = relink
+    save()
+
+
+def install_omarchy_icons():
+    """Writes the icon templates where Omarchy looks for them and has it redraw when they changed.
+    Never a reason to stop anything: whatever fails is left for the next start."""
+    omarchy = shutil.which("omarchy")
+    if not omarchy or not os.path.isdir(os.path.expanduser("~/.config/omarchy")):
+        return
+    try:
+        os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+        fd = os.open(os.path.join(CONFIG_DIR, "omarchy-icons.lock"),
+                     os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # another start has it: it does the work
+            _install_omarchy_icons(omarchy)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def remove_omarchy_icons():
+    """For install.sh --uninstall: the templates that are still as OMARemote wrote them."""
+    state, templates = _icon_state(), _icon_templates()
+    for name in OMARCHY_ICON_SETS:
+        dest = _icon_dest(name)
+        try:
+            have = _icon_there(dest)
+            if have is not None and (have == templates.get(name) or state.get(name) == hashlib.sha256(have).hexdigest()):
+                os.unlink(dest)
+        except (OSError, ValueError):
+            continue
+    try:
+        os.unlink(OMARCHY_ICON_STATE)
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------- files over SFTP
@@ -6611,6 +6818,15 @@ def main(argv):
         except (OSError, ValueError) as e:
             print(json.dumps({"error": str(e)}))
             return 1
+        return 0
+    if cmd == "icon-mark" and not rest:
+        print(icon_mark())
+        return 0
+    if cmd == "omarchy-icons" and rest in ([], ["--remove"]):
+        if rest:
+            remove_omarchy_icons()
+        else:
+            install_omarchy_icons()
         return 0
     if cmd == "watch-folder" and rest:
         try:

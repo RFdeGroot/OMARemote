@@ -78,6 +78,10 @@ Singleton {
     }
     property color success: "#a6e3a1"
     property color warning: "#f9e2af"
+    // The app icon's highlight (its arrow), for OmaremoteMark: Omarchy's own choice per theme, asked
+    // from omaremote-session icon-mark; green where Omarchy has none.
+    property string foundIconMark: ""
+    readonly property color iconMark: foundIconMark || success
     // Panels sit one step off the background, toward the foreground.
     // From Omarchy's own colours, never the lifted ones: glass is worked out from these.
     readonly property color surface: mix(background, Commons.Color.foreground, 0.045)
@@ -167,6 +171,23 @@ Singleton {
         }
     }
 
+    // A theme switch during a read runs one more once it ends, so the last switch counts.
+    property bool markAgain: false
+    Process {
+        id: markReader
+        running: true
+        command: [Quickshell.env("OMAREMOTE_BIN") || (Quickshell.shellDir + "/../../bin/omaremote-session"), "icon-mark"]
+        stdout: StdioCollector { id: markAnswer; waitForEnd: true }
+        onExited: function (exitCode) {
+            var c = exitCode === 0 ? markAnswer.text.trim() : ""
+            root.foundIconMark = /^#[0-9A-Fa-f]{6}$/.test(c) ? c : ""
+            if (root.markAgain) {
+                root.markAgain = false
+                running = true
+            }
+        }
+    }
+
     // omarchy-theme-set replaces the theme directory, killing any watch inside it; theme.name is
     // rewritten in place after the swap, so it is the one file whose watch survives (Flea, Theme.qml).
     FileView {
@@ -180,6 +201,10 @@ Singleton {
             shellFile.reload()
             Style.scheduleRefresh()
             Glass.reread()
+            if (markReader.running)
+                root.markAgain = true
+            else
+                markReader.running = true
         }
     }
 }

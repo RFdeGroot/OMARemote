@@ -43,5 +43,12 @@ class GhosttyVtPins(unittest.TestCase):
         self.assertIn("libghostty-vt-LICENSE", self.pkgbuild)
 
 
+class OmarchyIconTemplates(unittest.TestCase):
+    def test_the_package_installs_them(self):
+        pkgbuild = read("packaging", "arch", "PKGBUILD")
+        self.assertIn("for set in papercraft arcade; do", pkgbuild)
+        self.assertIn('"$pkgdir/usr/share/omaremote/omarchy-icons/$set/omaremote.svg.tpl"', pkgbuild)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2147,5 +2147,9 @@ FocusScope {
         else if (parts[0] === "scroll") editor.children[0].children[1].contentY = parseInt(parts[1])
     }
 
-    Component.onCompleted: root.takeKeys()
+    Component.onCompleted: {
+        root.takeKeys()
+        // The icon's templates for Omarchy's icon sets, once per manager start; detached.
+        Quickshell.execDetached([Sessions.bin, "omarchy-icons"])
+    }
 }

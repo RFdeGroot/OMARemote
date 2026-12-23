@@ -60,6 +60,11 @@ package() {
   install -Dm644 -t "$qml" ../build/qml/OMARemote/qmldir ../build/qml/OMARemote/omaremote_plugin.qmltypes
   install -Dm644 share/applications/omaremote.desktop "$pkgdir/usr/share/applications/omaremote.desktop"
   install -Dm644 share/icons/hicolor/scalable/apps/omaremote.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/omaremote.svg"
+  # The icon for Omarchy's icon sets, which omaremote-session puts into the user's config.
+  local set
+  for set in papercraft arcade; do
+    install -Dm644 "share/omarchy-icons/$set/omaremote.svg.tpl" "$pkgdir/usr/share/omaremote/omarchy-icons/$set/omaremote.svg.tpl"
+  done
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 ../build/ghostty-vt/stage/LICENSE "$pkgdir/usr/share/licenses/$pkgname/libghostty-vt-LICENSE"
   # The key releases are signed with: bin/omaremote-update checks updates against it.
