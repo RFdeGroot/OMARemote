@@ -1,17 +1,27 @@
 """The icon's templates for Omarchy's icon sets (`omaremote-session omarchy-icons`) and install.sh's
 fallback icon. Everything runs in a temporary HOME with a stand-in `omarchy` on PATH."""
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.realpath(os.path.join(HERE, ".."))
 BIN = os.path.join(REPO, "bin", "omaremote-session")
+sys.dont_write_bytecode = True
+_loader = importlib.machinery.SourceFileLoader("session", BIN)
+_spec = importlib.util.spec_from_loader("session", _loader)
+session = importlib.util.module_from_spec(_spec)
+_loader.exec_module(session)
 SETS = ("papercraft", "arcade")
 FALLBACK = os.path.join(REPO, "share", "icons", "hicolor", "scalable", "apps", "omaremote.svg")
 
@@ -278,6 +288,46 @@ class IconMark(Home):
     def test_nothing_for_no_palette_or_an_odd_one(self):
         for palette in ("exit 1", "printf 'icon_mark\\tred\\n'", "printf 'icon_mark\\t#bb9af7;x\\n'"):
             self.assertEqual(self.ask(palette), (0, ""), palette)
+
+
+class HungOmarchy(unittest.TestCase):
+    """An Omarchy tool that never ends is stopped with everything it started: the window asks again
+    at every theme switch, and each time would leave one more behind."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir = d.name
+
+    def ended(self, pidfile):
+        with open(pidfile) as f:
+            pid = int(f.read())
+        for _ in range(50):
+            try:
+                with open(f"/proc/{pid}/stat") as f:
+                    if f.read().rsplit(")", 1)[1].split()[0] == "Z":
+                        return True
+            except (FileNotFoundError, ProcessLookupError):
+                return True
+            time.sleep(0.05)
+        os.kill(pid, 9)
+        return False
+
+    def test_the_palette(self):
+        pidfile = os.path.join(self.dir, "pid")
+        hung = f"sleep 60 & echo $! > '{pidfile}'; wait"
+        with mock.patch.object(session, "OMARCHY_TIMEOUT", 0.5), mock.patch.object(session, "ICON_PALETTE", hung):
+            self.assertEqual(session.icon_mark(), "")
+        self.assertTrue(self.ended(pidfile))
+
+    def test_the_redraw(self):
+        pidfile = os.path.join(self.dir, "pid")
+        omarchy = os.path.join(self.dir, "omarchy")
+        write(omarchy, f"#!/bin/sh\n[ $2 = current ] && echo Papercraft && exit\nsleep 60 & echo $! > '{pidfile}'\nwait\n")
+        os.chmod(omarchy, 0o755)
+        with mock.patch.object(session, "OMARCHY_TIMEOUT", 0.5):
+            self.assertFalse(session._redraw_icons(omarchy))  # tried again at the next start
+        self.assertTrue(self.ended(pidfile))
 
 
 if __name__ == "__main__":

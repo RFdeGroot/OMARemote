@@ -827,7 +827,11 @@ class Ssh(unittest.TestCase):
             self.assertEqual(theme(""), today)
             self.assertEqual(theme(good), ["theme=" + good])
             self.assertEqual(theme(edge), ["theme=" + edge])
-            bad = ["breeze.ini", link, d, fifo, big, good + "\nclipboard=1", os.path.join(d, "missing.ini"),
+            # A name that is not UTF-8: the config sent to omaremote-ssh is, so this ended the launch.
+            odd = os.fsdecode(os.fsencode(d) + b"/th\xff.ini")
+            with open(odd, "w") as f:
+                f.write("x")
+            bad = ["breeze.ini", link, d, fifo, big, odd, good + "\nclipboard=1", os.path.join(d, "missing.ini"),
                    "/" + "x" * 5000]
             if os.geteuid() != 0:
                 bad.append(locked)

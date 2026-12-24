@@ -50,6 +50,9 @@ can write the sync folder), and **another account** on the same machine.
   NothingPrivateInArgv checks the known paths; extend it for new ones.
 - **Files we write:** the user's only (config 700/600, runtime 700); through symlinks, never over
   them (`write_user_file`); never a read-only file (`user_file_writable`); atomically.
+- **Files of our own in another program's folder** (the icon templates in `~/.config/omarchy/icons`):
+  only under our own name, only where nothing is or our unchanged copy is (its hash), never through
+  or over a symlink; taken away by `--uninstall` under the same rule.
 - **Config we change outside our own files** (`~/.ssh/config`, `hyprland.lua`): opt-in only, backed
   up first, a marked block removed exactly, nothing written while the config reports errors, and
   undone when the change breaks it.
@@ -228,6 +231,13 @@ an audit after two sync findings in a row found six more), and add the class her
 - **A regex guard on text uses `fullmatch` (or `\Z`), never `^...$` with `match`.** `$` also
   matches before a trailing newline, so `ID_RE` let "c-ab\n" through into ids, aliases and
   hosts (0.12.0 review). Every guard regex in bin/omaremote-session ends in `\Z`.
+- **A deadline ends everything that was started, not only the first process.** `capped_output` killed
+  the `bash` it ran and left the pipeline inside it behind; the window asks again at every theme
+  switch, so a hung Omarchy tool would have piled up. What runs under a deadline leads a session of
+  its own and the whole group is ended. (0.13.0 review, before release)
+- **A path or name from the environment may not be UTF-8.** Python holds such bytes as surrogates,
+  and writing them to a session process's config raised in the middle of a launch. Check that a value
+  encodes where it is accepted. (0.13.0 review, before release)
 - **What a front end reads is bounded together with the answer made from it.** The file the reader
   accepts must give an answer within the answer limit: `read resolved` answers the file and the
   resolved connections, so a store of 8 MiB made a 16 MiB answer and the window showed it broken; ASCII-escaping made it worse (3 to 12 bytes a character), so answers are UTF-8 counted in bytes, and what every row inherits (a group's settings, a credential set) is in the sum. The derived answer is bounded where the input is accepted: store_text sizes the `read resolved` answer of every file it writes and refuses over RESOLVED_MAX, and merge leaves out what would pass it, instead of bounding each field and hoping the product fits.
