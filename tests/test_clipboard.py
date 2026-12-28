@@ -183,6 +183,15 @@ fi
         with open(self.calls) as f:
             self.assertEqual(f.readline().split(), ["--no-newline", "--type", "text"])
 
+    def test_the_menus_paste_waits_for_the_clipboard_being_read(self):
+        # Sent at once, it would paste what was copied before: also after a clear.
+        for content, expected in ((b"copied just now", base64.b64encode(b"copied just now").decode()), (b"", "-")):
+            self.setUp()
+            self.stub(content, sleep=0.8)
+            self.run_view(True, ms=2000, mode="quiet-paste")
+            order = [l for l in self.received_lines if l.startswith("clip ") or l == "paste"]
+            self.assertEqual(order, ["clip " + expected, "paste"])
+
     def test_a_password_is_withheld_when_asked(self):
         self.stub_types(b"secret", "x-kde-passwordManagerHint")
         _, offered, _ = self.run_view(True, mode="withhold")
