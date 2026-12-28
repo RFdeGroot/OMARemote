@@ -24,8 +24,11 @@ constexpr uint32_t MAX_FRAME_PAYLOAD = 128u * 1024 * 1024;
 // Optional behaviours, listed by both ends in the handshake; one is used only when both list it.
 // "lock-state": the client sends Locks (Caps and Num Lock), see locks().
 constexpr const char* FEATURE_LOCK_STATE = "lock-state";
+// "client-repeat": the server's virtual keyboard does not repeat; a Key press of a key already down is
+// the client's repeat and drives it, so a slow link cannot leave a key repeating by itself.
+constexpr const char* FEATURE_CLIENT_REPEAT = "client-repeat";
 // What Hello lists: what this client supports.
-inline std::vector<std::string> ourFeatures() { return { FEATURE_LOCK_STATE }; }
+inline std::vector<std::string> ourFeatures() { return { FEATURE_LOCK_STATE, FEATURE_CLIENT_REPEAT }; }
 
 enum Codec : uint8_t { CODEC_RAW_BGRA = 0, CODEC_H264 = 1 };
 enum Chroma : uint8_t { CHROMA_NATIVE444 = 0, CHROMA_DUAL420 = 1, CHROMA_SINGLE420 = 2 };

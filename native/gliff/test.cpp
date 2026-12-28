@@ -765,6 +765,9 @@ static void video_tests()
 
 int main()
 {
+	expect(!gliff::rebinds_surfaces(nullptr), "no vendor string: dmabufs");
+	expect(!gliff::rebinds_surfaces("Mesa Gallium driver 26.1.0 for AMD Radeon Graphics"), "Mesa: dmabufs");
+	expect(gliff::rebinds_surfaces("Qualcomm Iris V4L2 stateful decoder"), "a stateful V4L2 driver: copied");
 	// Client messages: gliff-proto's fixtures (Hello with keymap "k" and feature "f").
 	encodes(gliff::hello("k", 3840, 2160, { gliff::CHROMA_DUAL420, gliff::CHROMA_SINGLE420 }, { "f" }),
 	        "82008301616b858101190f00190870820102816166", "Hello");
@@ -782,7 +785,8 @@ int main()
 	encodes(gliff::locks(false, true), "821182f4f5", "Locks");
 	encodes(gliff::locks(true, false), "821182f5f4", "Locks, caps");
 	encodes(gliff::hello("k", 3840, 2160, { gliff::CHROMA_DUAL420, gliff::CHROMA_SINGLE420 }, gliff::ourFeatures()),
-	        "82008301616b858101190f0019087082010281" "6a6c6f636b2d7374617465", "Hello lists lock-state");
+	        "82008301616b858101190f0019087082010282" "6a6c6f636b2d7374617465" "6d636c69656e742d726570656174",
+	        "Hello lists lock-state and client-repeat");
 	encodes(gliff::ping(7), "820b8107", "Ping (ClientMsg 11)");
 	offered_file_tests();
 	clipboard_paste_tests();

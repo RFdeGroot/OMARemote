@@ -51,8 +51,9 @@ desktop.
 ### From a release (recommended)
 
 Each [release](https://github.com/RFdeGroot/OMARemote/releases) has ready-built Arch packages for
-Intel/AMD (`x86_64`) and for Omarchy on Apple Silicon (`aarch64`, Arch Linux ARM). These commands
-download the newest one for your machine, and pacman installs it together with everything it needs:
+Intel/AMD (`x86_64`) and for Omarchy on ARM (`aarch64`, Arch Linux ARM): Apple Silicon, Snapdragon
+and NVIDIA N1x laptops. It has not been tested on Snapdragon and N1x yet, so reports are welcome.
+These commands download the newest one for your machine, and pacman installs it together with everything it needs:
 
 ```bash
 url=$(curl -s https://api.github.com/repos/RFdeGroot/OMARemote/releases | grep -o "https://[^\"]*-$(uname -m)\.pkg\.tar\.zst" | head -1)
@@ -574,15 +575,19 @@ accept ssh from yours, as for an SSH connection.
 - **Screen**: *Mirror* shows a remote screen as it is (*Screen name*, or empty for the focused
   one; with Gliff 0.5.1 or newer on the remote, empty gives a private screen when the remote has no
   monitor to mirror, such as a desktop with every display unplugged); *Private screen* gives the tab a screen of its own on the remote that follows the tab's size
-  and scale, and goes away when you disconnect.
+  and scale, and goes away when you disconnect. With a Gliff older than 0.5.3 on the remote, a
+  *Private screen* freezes when the remote reloads its Hyprland configuration, which every Omarchy
+  theme change does: update Gliff there and reconnect.
 - **Sharp text**: with VA-API here and a GPU-encoding remote, the picture is 4:4:4 (two H.264
   streams recombined, as Gliff does); *Colour* can ask *Low bandwidth* (4:2:0) or *Full 4:4:4*.
   Pictures go from the decoder to the screen as GPU buffers, without a copy; *Decoding: CPU* is
-  there for a GPU driver that misbehaves.
+  there for a GPU driver that misbehaves. Snapdragon's decoder is the exception: its pictures are
+  copied.
 - **Keys**: your own keyboard layout goes along. While the tab has the keyboard and the pointer is
   on the picture, the tab takes Hyprland's shortcuts, `super` included, as Gliff's own client does.
   Moving the pointer off gives them back, and so do `ctrl+alt+esc` and `shift+esc` (Settings ›
-  Keyboard: or *Double Esc*, or nothing else); a click takes them again.
+  Keyboard: or *Double Esc*, or nothing else); a click takes them again. With Gliff 0.5.2 or newer
+  on the remote, a held key repeats from this computer, so a slow link no longer leaves a key repeating.
 - **Clipboard** both ways, text, images and files: slow pastes show their progress with a cancel
   button, files land in `~/.cache/omaremote/clipboard/`. Nothing moves at connect: each machine keeps
   its own clipboard until something is copied during the session. After that a copy here is offered

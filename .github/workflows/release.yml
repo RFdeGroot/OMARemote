@@ -141,7 +141,7 @@ jobs:
             cat > notes.md <<EOF
           OMARemote is in early development: it works day to day, but expect rough edges. Please report what you run into: $GITHUB_SERVER_URL/$GH_REPO/issues
 
-          Install on Omarchy, on Intel/AMD (x86_64) or Apple Silicon (aarch64); pacman pulls in every dependency:
+          Install on Omarchy, on Intel/AMD (x86_64) or ARM (aarch64: Apple Silicon, Snapdragon, NVIDIA N1x); pacman pulls in every dependency:
 
           \`\`\`bash
           curl -LO $GITHUB_SERVER_URL/$GH_REPO/releases/download/$TAG/$pkg

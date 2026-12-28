@@ -425,7 +425,7 @@ class Decoder(unittest.TestCase):
                                                      "OMAREMOTE_LEDS": self.leds(False, True)})
         self.connected(p)
         hello = self.sent(log, 0)
-        self.assertEqual(hello[0][2][4], ["lock-state"])
+        self.assertEqual(hello[0][2][4], ["lock-state", "client-repeat"])
         self.assertEqual(self.sent(log, 17), [[False, True]])
         ui = socket.socket(socket.AF_UNIX)
         self.addCleanup(ui.close)
@@ -448,6 +448,31 @@ class Decoder(unittest.TestCase):
         self.assertEqual(self.sent(log, 17, 1, timeout=0.3), [])
         p.terminate()
         p.wait(5)
+
+    def keys_sent(self, features, count):
+        """The Key messages a server with these features gets for a key held through two repeats; another
+        key after it shows that everything before was read."""
+        log = os.path.join(tempfile.mkdtemp(), "log")
+        self.addCleanup(shutil.rmtree, os.path.dirname(log))
+        p = self.run_session((64, 40), "64x40", env={"FAKE_FEATURES": features, "FAKE_LOG": log})
+        self.connected(p)
+        ui = socket.socket(socket.AF_UNIX)
+        self.addCleanup(ui.close)
+        ui.connect(os.path.join(self.dir, "s"))
+        ui.sendall(b"key 1 30\nkey 1 30\nkey 1 30\nkey 0 30\nkey 1 31\nkey 0 31\n")
+        got = self.sent(log, 2, count)
+        p.terminate()
+        p.wait(5)
+        return got
+
+    def test_key_repeats_go_to_a_server_that_lists_client_repeat(self):
+        """"client-repeat" (Gliff 0.5.2): the server does not repeat by itself, our repeated presses do."""
+        self.assertEqual(self.keys_sent('["client-repeat"]', 6),
+                         [[30, True], [30, True], [30, True], [30, False], [31, True], [31, False]])
+
+    def test_an_older_server_gets_no_key_repeats(self):
+        """It repeats by itself: a second press of a key already down is not sent."""
+        self.assertEqual(self.keys_sent("[]", 4), [[30, True], [30, False], [31, True], [31, False]])
 
     def test_a_stream_larger_than_asked_for_ends_the_session(self):
         p = self.run_session((12000, 12000), "64x40")

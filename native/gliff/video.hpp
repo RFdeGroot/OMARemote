@@ -14,9 +14,15 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 
 namespace gliff
 {
+
+// Whether the VA-API driver (vaQueryVendorString) binds a new buffer to a surface on each decode, as
+// Qualcomm Iris's stateful V4L2 one does: a surface's exported dmabuf then shows an old picture, so
+// pictures are copied out instead (as gliff-vk/src/pipeline.rs tells the driver apart).
+inline bool rebinds_surfaces(const char* vendor) { return vendor && std::strstr(vendor, "V4L2 stateful"); }
 
 struct Planes
 {

@@ -99,6 +99,7 @@ struct Session
 
 	bool welcomed = false; // HelloAck arrived
 	bool serverLocks = false; // the server lists "lock-state": it takes Locks
+	bool serverRepeat = false; // the server lists "client-repeat": it takes our key repeats
 	bool endedByHost = false; // the host ended the session on purpose (error 257): not reconnected
 	bool connected = false; // the first picture is drawn
 	bool headless = false;
@@ -107,6 +108,7 @@ struct Session
 
 	AVBufferRef* hw = nullptr; // the VA-API device, when there is one
 	bool hwBroken = false;
+	bool copyPictures = false; // this driver's surfaces cannot go to the UI as dmabufs (rebinds_surfaces)
 	int hwErrors = 0;
 	Stream main, aux; // aux: Dual420's second picture
 	AVPacket* pkt = nullptr;
@@ -287,6 +289,11 @@ static void open_hw()
 		return;
 	}
 	log("decoding with VA-API");
+	const auto* dev = reinterpret_cast<const AVHWDeviceContext*>(g.hw->data);
+	const auto* va = static_cast<const AVVAAPIDeviceContext*>(dev->hwctx);
+	g.copyPictures = gliff::rebinds_surfaces(vaQueryVendorString(va->display));
+	if (g.copyPictures)
+		log("this VA-API driver moves a surface's buffer: copying each picture out of the GPU");
 }
 
 // FFmpeg asks for a format once it knows a picture's size and before it allocates anything for it
@@ -541,7 +548,7 @@ static void ensure_framebuffer(uint32_t w, uint32_t h);
 // converts it here, and keeps doing so).
 static bool show_gpu(bool dual)
 {
-	if (!g.gpuView || !on_gpu(g.main) || (dual && !on_gpu(g.aux)))
+	if (g.copyPictures || !g.gpuView || !on_gpu(g.main) || (dual && !on_gpu(g.aux)))
 		return false;
 	const int w = std::min(g.main.pic->width, int(g.stream.width)) & ~1;
 	const int h = std::min(g.main.pic->height, int(g.stream.height)) & ~1;
@@ -900,6 +907,8 @@ static bool handle_message(const uint8_t* body, uint32_t bodyLen, const uint8_t*
 			g.headless = m.headless;
 			g.serverLocks = std::find(m.features.begin(), m.features.end(), gliff::FEATURE_LOCK_STATE) != m.features.end();
 			g.clip->setServerDropsCrossed(g.serverLocks); // the same release: it checks seen_server too
+			g.serverRepeat =
+			    std::find(m.features.begin(), m.features.end(), gliff::FEATURE_CLIENT_REPEAT) != m.features.end();
 			log("session on %s%s, protocol %u", m.output.c_str(), m.headless ? " (private screen)" : "", m.version);
 			if (g.headless)
 				g.cursorState = "cursor-hide";
@@ -1243,7 +1252,12 @@ static void handle_line(const std::string& line)
 		if (code <= 0 || code > 0x2FF)
 			return;
 		if (down)
-			g.keysDown.insert(uint32_t(code));
+		{
+			// A press of a key already down is this computer's auto-repeat: only for a server that turned
+			// its own off. An older one repeats by itself.
+			if (!g.keysDown.insert(uint32_t(code)).second && !g.serverRepeat)
+				return;
+		}
 		else if (!g.keysDown.erase(uint32_t(code)))
 			return;
 		send_msg(gliff::key(uint32_t(code), down));
@@ -1271,7 +1285,8 @@ static void handle_line(const std::string& line)
 	// The UI draws dmabufs on its GPU ("gpu 1"), or stops doing so ("gpu 0": it could not import).
 	else if (cmd == "gpu" && w.size() >= 2)
 	{
-		const bool want = num(1) == 1 && g.hw && !g.hwBroken && !getenv("OMAREMOTE_GLIFF_NO_DMABUF");
+		const bool want =
+		    num(1) == 1 && g.hw && !g.hwBroken && !g.copyPictures && !getenv("OMAREMOTE_GLIFF_NO_DMABUF");
 		if (want == g.gpuView)
 			return;
 		g.gpuView = want;
@@ -1340,6 +1355,7 @@ static bool start_server()
 	g.isSelf = false;
 	g.welcomed = false;
 	g.serverLocks = false;
+	g.serverRepeat = false;
 	g.endedByHost = false;
 	g.stream = {};
 	g.haveStream = false;
