@@ -5,18 +5,29 @@ import qs.Commons
 // caption-size titles, fixed-width tabs, an accent edge under the current one.
 Item {
     id: root
-    // [{id, title, state, ringing, progress}] for the session tabs (ringing: its bell rang,
-    // Sessions.ringing; progress: {state, percent} while its terminal reports some, Sessions.progress).
+    // [{id, title, state, ringing, progress, panes}] for the session tabs (ringing: its bell rang,
+    // Sessions.ringing; progress: {state, percent} while its terminal reports some, Sessions.progress;
+    // panes: how many the tab is split into).
     property var tabs: []
     property string current: "home"
     signal picked(string id)
     signal closed(string id)
+    // A + after the tabs, on an SSH tab: its menu (another session, a split). x, y: where the menu
+    // goes, under the +, in window coordinates.
+    property bool canAdd: false
+    signal added(real x, real y)
+    function pressAdd() {
+        if (!canAdd)
+            return
+        var at = addButton.mapToItem(null, 0, addButton.height)
+        added(at.x, at.y)
+    }
 
     implicitHeight: Theme.chrome
     // Every session tab is the same width until the strip runs out of room, then they share it.
     readonly property int tabWidth: {
         var full = Math.round(Theme.caption * 12) + Theme.hitMin + 2 * Theme.padX
-        var room = (width - home.width) / Math.max(1, tabs.length)
+        var room = (width - home.width - (canAdd ? Theme.hitMin : 0)) / Math.max(1, tabs.length)
         return Math.round(Math.max(Theme.hitMin * 3, Math.min(full, room)))
     }
 
@@ -31,6 +42,7 @@ Item {
         property bool last: false
         property bool ringing: false // Ghostty's tab that needs attention: coloured until selected
         property var progress: null  // {state, percent}: a thin bar along its top edge
+        property int panes: 1        // a split tab says into how many
         readonly property bool on: root.current === tabId
         height: root.height
 
@@ -76,8 +88,8 @@ Item {
         Text {
             anchors.left: markGlyph.visible ? markGlyph.right : parent.left
             anchors.leftMargin: markGlyph.visible ? Theme.gap * 0.75 : Theme.padX
-            anchors.right: tab.closable ? closeHit.left : parent.right
-            anchors.rightMargin: tab.closable ? 0 : Theme.padX
+            anchors.right: paneCount.visible ? paneCount.left : tab.closable ? closeHit.left : parent.right
+            anchors.rightMargin: paneCount.visible ? Theme.gap : tab.closable ? 0 : Theme.padX
             anchors.verticalCenter: parent.verticalCenter
             text: tab.title
             elide: Text.ElideRight
@@ -85,6 +97,27 @@ Item {
             color: tab.on ? Theme.foreground : tab.ringing ? Theme.accent : Theme.muted
             font.family: Theme.font
             font.pixelSize: Theme.caption
+        }
+        Row {
+            id: paneCount
+            visible: tab.panes > 1
+            anchors.right: closeHit.left
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 3
+            Glyph {
+                anchors.verticalCenter: parent.verticalCenter
+                text: "\uf0db"
+                size: Math.round(Theme.caption * 0.85)
+                color: Theme.muted
+            }
+            Text {
+                textFormat: Text.PlainText
+                anchors.verticalCenter: parent.verticalCenter
+                text: tab.panes
+                color: Theme.muted
+                font.family: Theme.font
+                font.pixelSize: Math.round(Theme.caption * 0.85)
+            }
         }
         MouseArea {
             id: mouse
@@ -149,7 +182,31 @@ Item {
                 closable: true
                 ringing: !!modelData.ringing
                 progress: modelData.progress || null
+                panes: modelData.panes || 1
                 last: index === root.tabs.length - 1
+            }
+        }
+        Item {
+            id: addButton
+            visible: root.canAdd
+            width: Theme.hitMin
+            height: root.height
+            Rectangle {
+                anchors.fill: parent
+                color: addMouse.containsMouse ? Theme.hover : "transparent"
+            }
+            Glyph {
+                anchors.centerIn: parent
+                text: "\uf067"
+                size: Theme.caption
+                color: addMouse.containsMouse ? Theme.foreground : Theme.muted
+            }
+            MouseArea {
+                id: addMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.pressAdd()
             }
         }
     }

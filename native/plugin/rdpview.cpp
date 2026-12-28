@@ -156,6 +156,8 @@ void RdpView::tryAttach()
 
 void RdpView::detach()
 {
+	m_pasteWanted = false;
+	m_rightAt.invalidate();
 	m_attachTimer.stop();
 	stopWatchingClipboard();
 	if (m_fd < 0)
@@ -505,6 +507,22 @@ void RdpView::handleLine(const QByteArray& line)
 		setHoveredLink(w[1] == "-" || w[1].size() > 16384 ? QString() : unb64(w[1]));
 	else if (cmd == "open-url" && w.size() >= 2 && w[1].size() <= 16384)
 		emit openUrl(unb64(w[1]));
+	else if (cmd == "menu" && w.size() == 4 && line.size() <= 64)
+	{
+		// Only as the answer to a right click this view just sent: a session opens no menu by itself.
+		if (!m_rightAt.isValid() || m_rightAt.elapsed() > 1000)
+			return;
+		bool okX = false, okY = false;
+		const int x = w[1].toInt(&okX), y = w[2].toInt(&okY);
+		const QRectF r = imageRect();
+		const QSize picture = remoteSize();
+		if (!okX || !okY || r.isEmpty() || picture.isEmpty())
+			return;
+		m_rightAt.invalidate();
+		// From the picture's pixels to the item's coordinates, whatever the screen's scale.
+		emit contextMenu(r.x() + qBound(0, x, picture.width()) * r.width() / picture.width(),
+		                 r.y() + qBound(0, y, picture.height()) * r.height() / picture.height(), w[3] == "1");
+	}
 	else if (cmd == "cursor-pointer")
 		setCursor(Qt::PointingHandCursor);
 	else if (cmd == "cursor-default")
@@ -1132,6 +1150,8 @@ void RdpView::mousePressEvent(QMouseEvent* e)
 	const QPoint p = toRemote(e->position());
 	if (b == 3)
 		m_middleAt.start(); // a terminal may ask for the selection to paste (want-primary)
+	if (b == 2)
+		m_rightAt.start(); // a terminal may answer with its menu
 	if (b)
 		send("button " + QByteArray::number(b) + " 1 " + QByteArray::number(p.x()) + ' ' + QByteArray::number(p.y()));
 	e->accept();
@@ -1393,6 +1413,21 @@ void RdpView::applyHeldClip()
 		QGuiApplication::clipboard()->setText(m_lastClip);
 }
 
+void RdpView::copy()
+{
+	send("copy"); // the text comes back as a `clip` line, under its rules
+}
+
+// The session pastes the clipboard it was last sent. Coming back from the menu, the view may still be
+// reading what was copied meanwhile: the paste follows that.
+void RdpView::paste()
+{
+	if (m_clipReading)
+		m_pasteWanted = true;
+	else
+		send("paste");
+}
+
 void RdpView::cancelPaste(int job)
 {
 	send("clip-cancel " + QByteArray::number(job));
@@ -1442,6 +1477,11 @@ void RdpView::sendClipboard(bool force)
 			const bool again = m_clipAgainForce;
 			m_clipAgain = m_clipAgainForce = false;
 			sendClipboard(again);
+		}
+		if (m_pasteWanted && !m_clipReading) {
+			m_pasteWanted = false;
+			if (hasActiveFocus())
+				send("paste");
 		}
 	};
 	const bool withhold = m_withholdPasswords;

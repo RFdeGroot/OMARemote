@@ -2678,6 +2678,48 @@ class Hotkeys(unittest.TestCase):
                 flags = {s["id"]: s["hotkey"] for s in session.list_sessions()}
         self.assertEqual(flags, {"s1": True, "s2": False, "s3": False})
 
+    def test_a_second_ssh_session_is_numbered(self):
+        ssh = {"id": "c1", "name": "web", "host": "h", "protocol": "ssh"}
+
+        def running(*names, state="connected", connection="c1"):
+            return [{"connection": connection, "name": n, "state": state} for n in names]
+        self.assertEqual(session.session_name(ssh, []), "web")
+        self.assertEqual(session.session_name(ssh, running("web")), "web (2)")
+        self.assertEqual(session.session_name(ssh, running("web", "web (2)")), "web (3)")
+        self.assertEqual(session.session_name(ssh, running("web (2)")), "web")  # the lowest free one
+        self.assertEqual(session.session_name(ssh, running("web", state="ended")), "web")
+        self.assertEqual(session.session_name(ssh, running("web", connection="c2")), "web")
+        self.assertEqual(session.session_name(dict(ssh, name=""), running("h")), "h (2)")
+        # A live RDP reconnect runs two for a moment: the new one keeps the name.
+        self.assertEqual(session.session_name(dict(ssh, protocol="rdp"), running("web")), "web")
+
+    def test_the_shortcut_keeps_to_the_session_that_has_the_window(self):
+        from unittest import mock
+        conn = {"id": "c1", "openIn": "hotkey", "protocol": "ssh", "host": "h"}
+        two = [{"id": "s2", "connection": "c1", "state": "connected", "view": "tab"},  # the newest first
+               {"id": "s1", "connection": "c1", "state": "connected", "view": "window"}]
+        with mock.patch.object(session, "load_connections", lambda *a: [conn]), \
+             mock.patch.object(session, "list_sessions", lambda: two), \
+             mock.patch.object(session, "_session_window", return_value=None) as window, \
+             mock.patch.object(session, "open_window", return_value=0):
+            session.toggle("c1")
+        self.assertEqual(window.call_args[0][0]["id"], "s1")
+
+    def test_only_the_session_the_shortcut_acts_on_is_listed_as_hotkey(self):
+        import tempfile
+        from unittest import mock
+        for first, expected in (("window", {"s1": True, "s2": False}), ("tab", {"s1": False, "s2": True})):
+            with tempfile.TemporaryDirectory() as d:
+                for n, (sid, view) in enumerate((("s1", first), ("s2", "tab"))):
+                    with open(os.path.join(d, sid + ".json"), "w") as f:
+                        json.dump({"id": sid, "connection": "hk", "state": "connected", "tab": True, "view": view,
+                                   "started": n + 1}, f)
+                with mock.patch.object(session, "SESSIONS_DIR", d), \
+                     mock.patch.object(session, "_alive", lambda *a: True), \
+                     mock.patch.object(session, "load_connections",
+                                       lambda *a: [{"id": "hk", "openIn": "hotkey", "protocol": "ssh"}]):
+                    self.assertEqual({s["id"]: s["hotkey"] for s in session.list_sessions()}, expected)
+
     def test_the_close_key_is_whatever_closes_a_window(self):
         self.assertEqual(session.close_key([{"modmask": 64, "key": "W", "description": "Close window"}]), "super+w")
         self.assertEqual(session.close_key([{"modmask": 64, "key": "W", "description": "Something else"},

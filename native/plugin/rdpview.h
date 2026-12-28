@@ -141,6 +141,9 @@ public:
 	Q_INVOKABLE void answerCredentials(const QString& user, const QString& domain, const QString& password);
 	Q_INVOKABLE void cancelPrompt();
 	Q_INVOKABLE void sendCtrlAltDel();
+	// A terminal's right-click menu (SSH): what ctrl+shift+c and ctrl+shift+v do.
+	Q_INVOKABLE void copy();
+	Q_INVOKABLE void paste();
 	Q_INVOKABLE void disconnectSession();
 	Q_INVOKABLE void releaseAllKeys();
 	Q_INVOKABLE void cancelPaste(int job);
@@ -182,6 +185,8 @@ signals:
 	// text, title possibly empty. The UI shows it (Notifier), within Ghostty's rate limits.
 	void desktopNotification(const QString& title, const QString& body);
 	void openUrl(const QString& url);
+	// A right click the terminal did not take (SSH, `menu` lines): where, in the item's coordinates.
+	void contextMenu(qreal x, qreal y, bool hasSelection);
 	// A paste from the remote that takes a while (Gliff): bytes so far, the total (0: unknown), what.
 	void pasteProgress(int job, double got, double total, const QString& what);
 	void pasteDone(int job);
@@ -328,6 +333,8 @@ private:
 	QTimer* m_progressTimer = nullptr;
 	void setProgress(const QString& state, int percent);
 	QElapsedTimer m_middleAt; // the last middle press sent: a terminal's want-primary answers only then
+	QElapsedTimer m_rightAt; // the last right press sent: a terminal's menu opens only then
+	bool m_pasteWanted = false; // Paste asked while the clipboard was still being read
 	void setWorkingDirectory(const QString& dir);
 	void setHoveredLink(const QString& url);
 	bool m_newNode = false; // the frame's format changed: the node reads it only when made

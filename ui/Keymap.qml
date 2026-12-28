@@ -80,13 +80,19 @@ Singleton {
         { group: "In a session", context: "session", action: "home", keys: ["ctrl+alt+home"], label: "Back to connections", run: false },
         { group: "In a session", context: "session", action: "nextTab", keys: ["ctrl+alt+pgdown"], label: "Next tab", run: false },
         { group: "In a session", context: "session", action: "previousTab", keys: ["ctrl+alt+pgup"], label: "Previous tab", run: false },
-        { group: "In a session", context: "session", action: "closeTab", keys: ["ctrl+alt+w"], label: "Disconnect: close this tab (or its own window)", run: false },
+        { group: "In a session", context: "session", action: "closeTab", keys: ["ctrl+alt+w"], label: "Close this pane, tab or own window", run: false },
         { group: "In a session", context: "session", action: "cad", keys: ["ctrl+alt+end"], label: "Send Ctrl+Alt+Del", run: false },
         { group: "In a session", context: "session", action: "unlock", keys: ["ctrl+alt+r"], label: "RDP: reconnect (a locked desktop comes back signed in)", run: false },
         { group: "In a session", context: "session", action: "releaseSuper", keys: ["ctrl+alt+escape"], label: "Gliff: stop sending Super and Hyprland's shortcuts", run: false },
         { group: "In a session", context: "session", action: "sessionQuick", keys: ["ctrl+alt+n"], label: "Quick connect (the session stays)", run: false },
         { group: "In a session", context: "session", action: "sshCopy", keys: ["ctrl+shift+c", "super+c"], label: "SSH: copy the selection (drag, double-click a word, triple-click a line)", run: false },
         { group: "In a session", context: "session", action: "sshFind", keys: ["ctrl+shift+f"], label: "SSH: find in the scrollback (Enter older, shift+Enter newer, Escape closes)", run: false },
+        { group: "In a session", context: "session", action: "sshAnother", keys: ["ctrl+shift+t"], label: "SSH tab: open another session to it (the + after the tabs)", run: false },
+        { group: "In a session", context: "session", action: "sshSplitRight", keys: ["ctrl+shift+o"], label: "SSH tab: split right", run: false },
+        { group: "In a session", context: "session", action: "sshSplitDown", keys: ["ctrl+shift+e"], label: "SSH tab: split down", run: false },
+        { group: "In a session", context: "session", action: "sshPane", keys: ["ctrl+alt+arrows"], label: "SSH split: go to the pane that way", run: false },
+        { group: "In a session", context: "session", action: "sshResize", keys: ["super+ctrl+alt+shift+arrows"], label: "SSH split: move the divider", run: false },
+        { group: "In a session", context: "session", action: "sshZoomPane", keys: ["ctrl+shift+return"], label: "SSH split: zoom the pane, and back", run: false },
         { group: "In a session", context: "session", action: "sshLink", keys: ["ctrl+click"], label: "SSH: open the link (hold ctrl to see where it goes)", run: false },
         { group: "In a session", context: "session", action: "sshPaste", keys: ["ctrl+shift+v", "super+v"], label: "SSH: paste (shift+insert too; a middle click pastes what you last selected)", run: false },
         { group: "In a session", context: "session", action: "sshZoom", keys: ["ctrl+=", "ctrl+-", "ctrl+0"], label: "SSH: bigger or smaller text, ctrl+0 back (this tab)", run: false },
@@ -200,7 +206,7 @@ Singleton {
         var names = { "return": "⏎", "enter": "⏎", "escape": "Esc", "delete": "Del", "pgup": "PgUp",
                       "pgdown": "PgDn", "up": "↑", "down": "↓", "left": "←", "right": "→", "space": "Space",
                       "tab": "Tab", "home": "Home", "end": "End", "menu": "Menu", "f1": "F1", "f2": "F2",
-                      "ctrl": "Ctrl", "alt": "Alt", "shift": "Shift", "super": "Super", "rctrl": "Right Ctrl" }
+                      "arrows": "Arrows", "ctrl": "Ctrl", "alt": "Alt", "shift": "Shift", "super": "Super", "rctrl": "Right Ctrl" }
         return session(spec).split("+").map(function (p) { return names[p] || p }).join(" ")
     }
 

@@ -5,13 +5,18 @@ import OMARemote
 import "js/Format.js" as Format
 import "js/Limits.js" as Limits
 
-// One session tab: the remote desktop, and whatever stands in front of it (connecting, a question
-// from the session, or why it ended).
+// One session tab (or one pane of a split SSH tab): the remote desktop, and whatever stands in front
+// of it (connecting, a question from the session, or why it ended).
 Item {
     id: root
     // The backend's record of this session (Sessions.sessions entry).
     property var session: null
+    // Has the keyboard: the shown tab's session, in a split the active pane's.
     property bool current: false
+    // On screen: in a split every pane of the tab shown.
+    property bool shown: current
+    // In a split with other panes.
+    property bool pane: false
     // Shown in an own window (SessionWindow) instead of a tab.
     property bool inWindow: false
     readonly property var connection: { Store.connections; return session ? Store.get(session.connection) : null }
@@ -22,7 +27,11 @@ Item {
 
     signal reconnectRequested()
     signal closeRequested()
-    signal navigate(string where) // home, next, previous, keys, window (out of the tab), tab (into one), quick (connect)
+    // home, next, previous, keys, window (out of the tab), tab (into one), quick (connect), another (a
+    // second SSH session), split:row, split:column, pane:<way>, nudge:<way>:<pixels>, zoom
+    signal navigate(string where)
+    // A terminal's right click, where the pointer is in the window.
+    signal menuRequested(real x, real y, bool hasSelection)
     signal toggleFullscreen()
     signal togglePinned()
 
@@ -36,13 +45,25 @@ Item {
         else
             view.forceActiveFocus()
     }
-
-    onCurrentChanged: {
-        if (current)
-            Qt.callLater(focusDesktop)
-        else
-            closeSearch() // another tab: the search ends, as the bar goes
+    // Later, when the screen has caught up: only if this is still the one (in a split the other
+    // panes are on screen too, and could be given the keyboard back). A timer, which goes with its
+    // view: a session's tab can be gone by then.
+    Timer {
+        id: focusLater
+        interval: 0
+        onTriggered: if (root.current) root.focusDesktop()
     }
+    // The right-click menu's Copy and Paste, as ctrl+shift+c and ctrl+shift+v.
+    function copy() {
+        view.copy()
+    }
+    function paste() {
+        view.paste()
+    }
+
+    onCurrentChanged: if (current) focusLater.restart()
+    onShownChanged: if (!shown) closeSearch() // another tab: the search ends, as the bar goes
+    clip: pane // nothing of a narrow pane spills into its neighbour
 
     // In front of the user: the shown tab of the active manager window, or the active own or hotkey
     // window. Coming back after the connection's unlockAfter minutes away reconnects (RDP), so a
@@ -68,16 +89,17 @@ Item {
                 && Format.unlockDue(session.protocol, connection ? connection.unlockAfter : 0, away))
             root.reconnectRequested()
     }
-    onHasPromptChanged: if (current) Qt.callLater(focusDesktop)
+    onHasPromptChanged: if (current) focusLater.restart()
     onLiveChanged: {
         if (!live)
             reconnect = null
         if (current)
-            Qt.callLater(focusDesktop)
+            focusLater.restart()
         if (!live && isSsh)
             Qt.callLater(root.filesAfterSession)
-        // Settings › Sessions: a clean end goes straight back, unless its files question waits.
-        if (!live && Format.closeOnEnd(session, Store.ui.sessionEnd)
+        // Settings › Sessions: a clean end goes straight back, unless its files question waits. In a
+        // split the pane always closes, as in Ghostty; a failed or dropped one stays with its panel.
+        if (!live && Format.closeOnEnd(session, pane ? "close" : Store.ui.sessionEnd)
                 && !(isSsh && Sessions.isMounted(session.connection) && (Store.ui.sftpOnEnd || "ask") === "ask"))
             Qt.callLater(root.closeRequested)
     }
@@ -110,7 +132,7 @@ Item {
     // A remote desktop and the area around it stay opaque on a see-through window.
     Rectangle {
         anchors.fill: parent
-        visible: root.current && Theme.glass.on && !root.isSsh
+        visible: root.shown && Theme.glass.on && !root.isSsh
         color: Theme.background
     }
 
@@ -118,14 +140,14 @@ Item {
     // the tab never shows bare desktop. Gone once the picture (which carries it) is there.
     Rectangle {
         anchors.fill: parent
-        visible: root.current && root.isSsh && Theme.glass.on && view.remoteSize.width <= 0
+        visible: root.shown && root.isSsh && Theme.glass.on && view.remoteSize.width <= 0
         color: Qt.rgba(Theme.background.r, Theme.background.g, Theme.background.b, Theme.glass.terminal / 255)
     }
 
     RdpView {
         id: view
         anchors.fill: parent
-        visible: root.current
+        visible: root.shown
         socketPath: root.live && root.session.socket ? root.session.socket : ""
         // RDP: the desktop follows the tab unless fixed. VNC: fit scales the picture to the tab,
         // native shows it pixel for pixel, resize asks the server to follow the tab. SSH: the
@@ -173,6 +195,8 @@ Item {
             } else if (root.isSsh && root.live && event.key === Qt.Key_F && root.onlyMods(event, Qt.ControlModifier | Qt.ShiftModifier)) {
                 root.openSearch() // Ghostty's find (ctrl+shift+f)
                 event.accepted = true
+            } else if (root.splitKey(event)) {
+                event.accepted = true
             } else if (root.searching && event.key === Qt.Key_Escape && root.onlyMods(event, 0)) {
                 root.closeSearch() // Escape ends a search, as Ghostty's, before the terminal gets it
                 event.accepted = true
@@ -184,6 +208,12 @@ Item {
                 event.accepted = true
         }
         onActiveFocusChanged: if (!activeFocus) root.hostHeld = false
+        onContextMenu: function (x, y, hasSelection) {
+            if (!root.isSsh)
+                return
+            var at = view.mapToItem(null, x, y)
+            root.menuRequested(at.x, at.y, hasSelection)
+        }
         onPasteProgress: function (job, got, total, what) {
             root.paste = { job: job, got: got, total: total, what: what }
         }
@@ -234,10 +264,12 @@ Item {
         color: Theme.surface
         border.width: 1
         border.color: Theme.warning
-        RowLayout {
+        GridLayout {
             id: reconnectRow
             anchors.centerIn: parent
-            spacing: Theme.gap * 2
+            columnSpacing: Theme.gap * 2
+            rowSpacing: Theme.gap
+            columns: root.pane && root.width < 520 ? 1 : 4
             // Still: an endless animation would redraw the window every frame for as long as a try
             // waits for the computer.
             Glyph {
@@ -291,7 +323,7 @@ Item {
     }
     Rectangle {
         id: linkPreview
-        readonly property string url: root.current ? view.hoveredLink : ""
+        readonly property string url: root.shown ? view.hoveredLink : ""
         visible: url !== ""
         anchors.bottom: parent.bottom
         anchors.margins: Theme.gap
@@ -348,7 +380,7 @@ Item {
     Rectangle {
         anchors.fill: parent
         z: 15
-        visible: root.ringing && root.bellBorder && root.current
+        visible: root.ringing && root.bellBorder && root.shown
         color: "transparent"
         border.width: 2
         border.color: Theme.accent
@@ -362,7 +394,7 @@ Item {
         anchors.right: parent.right
         height: 3
         z: 12
-        visible: root.current && state_ !== ""
+        visible: root.shown && state_ !== ""
         state_: view.progressState
         percent: view.progressPercent
     }
@@ -425,7 +457,7 @@ Item {
     Rectangle {
         id: findBar
         objectName: "findBar" // for the tests
-        visible: root.searching && root.current
+        visible: root.searching && root.shown
         // Which corner, as Ghostty's: a drag ends in the nearest one.
         property bool atRight: true
         property bool atTop: true
@@ -520,7 +552,7 @@ Item {
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
         anchors.bottomMargin: Theme.panelPad
-        visible: root.current && !!root.paste
+        visible: root.shown && !!root.paste
         width: pasteRow.implicitWidth + 2 * Theme.padX
         height: pasteRow.implicitHeight + Theme.gap * 2
         radius: Theme.radius
@@ -557,6 +589,8 @@ Item {
     // and for the panel of an ended session alike. True when the key was one of them; with Right
     // Ctrl held every key is OMARemote's, a chord or not.
     function chord(event) {
+        if (nudgeKey(event)) // holds ctrl+alt too
+            return true
         if (!Keymap.isSessionChord(event, hostHeld))
             return false
         if (event.key === Qt.Key_Home) root.navigate("home")
@@ -574,8 +608,59 @@ Item {
         else if (event.key === Qt.Key_B && root.isSsh) Sessions.browse(root.session.connection, view.workingDirectory)
         else if (event.key === Qt.Key_R && live && root.session.protocol === "rdp") root.reconnectRequested()
         else if (event.key === Qt.Key_W) root.closeRequested()
+        else if (root.pane && !root.inWindow && root.arrow(event.key)) root.navigate("pane:" + root.arrow(event.key))
         else return Keymap.sessionKeys === "rctrl"
         return true
+    }
+
+    function arrow(key) {
+        return key === Qt.Key_Left ? "left" : key === Qt.Key_Right ? "right"
+             : key === Qt.Key_Up ? "up" : key === Qt.Key_Down ? "down" : ""
+    }
+    // The divider: super+ctrl+alt+shift+arrows by 100 pixels, as in Omarchy's Ghostty config, since
+    // Omarchy moves windows with Ghostty's own super+ctrl+shift+arrows (10 pixels, where they arrive).
+    // Held down, it goes on moving.
+    function nudgeKey(event) {
+        if (!isSsh || inWindow || !pane || !arrow(event.key))
+            return false
+        var mods = Qt.MetaModifier | Qt.ControlModifier | Qt.ShiftModifier
+        var far = onlyMods(event, mods | Qt.AltModifier)
+        if (!far && !onlyMods(event, mods))
+            return false
+        navigate("nudge:" + arrow(event.key) + (far ? ":100" : ":10"))
+        return true
+    }
+    // Ghostty's keys for tabs and splits, in an SSH tab of the manager. True when the key was one;
+    // those for a split only when there is one, else the session gets them.
+    function splitKey(event) {
+        if (!isSsh || inWindow)
+            return false
+        var where = ""
+        if (!onlyMods(event, Qt.ControlModifier | Qt.ShiftModifier))
+            return false
+        if (event.key === Qt.Key_T)
+            where = "another"
+        else if (event.key === Qt.Key_O)
+            where = "split:row"
+        else if (event.key === Qt.Key_E)
+            where = "split:column"
+        else if (pane && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter))
+            where = "zoom"
+        else
+            return false
+        if (!event.isAutoRepeat)
+            navigate(where)
+        return true
+    }
+
+    // An unfocused pane, dimmed as Ghostty's (unfocused-split-opacity 0.7). It takes no clicks.
+    Rectangle {
+        objectName: "dim"
+        anchors.fill: parent
+        z: 18
+        visible: root.pane && root.shown && !root.current
+        color: Theme.background
+        opacity: 0.3
     }
 
     // ---------------------------------------------------------------- connecting
@@ -646,11 +731,14 @@ Item {
     Column {
         id: ended
         anchors.centerIn: parent
-        width: Math.min(parent.width - 4 * Theme.panelPad, 520)
+        // In a split the panel may be all the room there is.
+        readonly property bool tight: root.pane && (root.width < 440 || root.height < 320)
+        width: Math.min(parent.width - (tight ? 2 : 4) * Theme.panelPad, 520)
         visible: !root.live && !!root.session
-        spacing: Theme.gap * 1.5
+        spacing: tight ? Theme.gap : Theme.gap * 1.5
         Glyph {
             anchors.horizontalCenter: parent.horizontalCenter
+            visible: !ended.tight
             text: root.session && root.session.state === "failed" ? "" : ""
             size: Theme.display * 2
             color: root.session && root.session.state === "failed" ? Theme.urgent : Theme.muted
@@ -662,42 +750,52 @@ Item {
             text: root.session && root.session.state === "failed" ? "Connection failed" : "Disconnected"
             color: Theme.foreground
             font.family: Theme.font
-            font.pixelSize: Theme.heading
+            font.pixelSize: ended.tight ? Theme.body : Theme.heading
         }
         Text {
             textFormat: Text.PlainText
             width: parent.width
             horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.Wrap
+            maximumLineCount: ended.tight ? 3 : 100
+            elide: Text.ElideRight
             visible: text !== ""
             text: root.session ? (root.session.error || "") : ""
             color: Theme.urgent
             font.family: Theme.font
             font.pixelSize: Theme.small
         }
-        Row {
+        Grid {
             anchors.horizontalCenter: parent.horizontalCenter
             spacing: Theme.gap
-            ActionButton { primary: true; icon: ""; text: "Reconnect"; hint: "⏎"; onClicked: root.reconnectRequested() }
-            ActionButton { text: "Log"; hint: "l"; onClicked: Sessions.openLog(root.session) }
-            ActionButton { text: root.inWindow ? "Close" : "Close tab"; hint: "w"; onClicked: root.closeRequested() }
+            // Under each other where the pane is too narrow for them side by side.
+            columns: reconnectButton.implicitWidth + logButton.implicitWidth + closeButton.implicitWidth
+                     + 2 * spacing <= ended.width ? 3 : 1
+            horizontalItemAlignment: Grid.AlignHCenter
+            ActionButton { id: reconnectButton; primary: true; icon: ""; text: "Reconnect"; hint: "⏎"; onClicked: root.reconnectRequested() }
+            ActionButton { id: logButton; text: "Log"; hint: "l"; onClicked: Sessions.openLog(root.session) }
+            ActionButton { id: closeButton; text: root.inWindow ? "Close" : root.pane ? "Close pane" : "Close tab"; hint: "w"; onClicked: root.closeRequested() }
         }
         // Its files still mounted (Settings › SSH: ask).
-        Row {
+        Grid {
             id: filesQuestion
+            columns: mountedText.implicitWidth + unmountButton.implicitWidth + keepButton.implicitWidth
+                     + 2 * spacing <= ended.width ? 3 : 1
+            horizontalItemAlignment: Grid.AlignHCenter
+            verticalItemAlignment: Grid.AlignVCenter
             anchors.horizontalCenter: parent.horizontalCenter
             visible: root.filesStillMounted && !root.filesAsked && (Store.ui.sftpOnEnd || "ask") === "ask"
             spacing: Theme.gap
             Text {
+                id: mountedText
                 textFormat: Text.PlainText
-                anchors.verticalCenter: parent.verticalCenter
                 text: "Its files are still mounted"
                 color: Theme.muted
                 font.family: Theme.font
                 font.pixelSize: Theme.small
             }
-            ActionButton { text: "Unmount"; hint: "u"; onClicked: { Sessions.unmountFiles(root.session.connection); root.filesAsked = true } }
-            ActionButton { text: "Keep"; onClicked: root.filesAsked = true }
+            ActionButton { id: unmountButton; text: "Unmount"; hint: "u"; onClicked: { Sessions.unmountFiles(root.session.connection); root.filesAsked = true } }
+            ActionButton { id: keepButton; text: "Keep"; onClicked: root.filesAsked = true }
         }
         focus: visible && root.current
         Keys.onReleased: function (event) {
@@ -705,7 +803,7 @@ Item {
                 event.accepted = true
         }
         Keys.onPressed: function (event) {
-            if (root.hostKey(event, true) || root.chord(event)) {
+            if (root.hostKey(event, true) || root.chord(event) || root.splitKey(event)) {
                 event.accepted = true
                 return
             }

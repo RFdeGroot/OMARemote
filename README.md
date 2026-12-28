@@ -224,7 +224,7 @@ chose. The status bar and the keymap sheet show the keys as they are.
 | `ctrl+alt+r` | RDP: reconnect, so a locked desktop comes back signed in |
 | `ctrl+alt+⏎` | fullscreen, as SUPER+F (the Omarchy bar hidden, tabs and pinned list kept) |
 | `ctrl+alt+o` | move the session to its own window (`ctrl+alt+t` there: back into a tab) |
-| `ctrl+alt+w` | disconnect: close the tab (or its own window) |
+| `ctrl+alt+w` | disconnect: close the tab or split pane (or its own window) |
 | `ctrl+alt+h` | hide a hotkey window (its shortcut brings it back) |
 | `ctrl+alt+p` | pin or unpin the connections list |
 | `ctrl+alt+n` | quick connect, the session keeps running |
@@ -544,6 +544,18 @@ In its own window or a hotkey window it keeps running when you close OMARemote.
   the bar to another corner when it is in the way.
   Remote programs can set your clipboard (OSC 52, as tmux and Neovim do). The `ctrl+alt` keys stay
   OMARemote's, as in every session.
+- **Tabs and splits**, on Ghostty's keys: `ctrl+shift+t` opens another session to the same
+  connection in a tab of its own (named `name (2)`), `ctrl+shift+o` in a pane to the right,
+  `ctrl+shift+e` in a pane below. `ctrl+alt+arrows` go to the pane that way,
+  `super+ctrl+alt+shift+arrows` move the divider (Omarchy's Ghostty keys; or drag it), `ctrl+shift+enter` zooms the pane to the
+  whole tab and back, and `ctrl+alt+w` closes the pane (the last one closes the tab; the tab's `x`
+  closes all of them). The **+** after the tabs offers a new tab, both splits and another connection.
+  A right click in the terminal gives a menu: Copy, Paste, both splits, a new tab and Close (where a program
+  uses the mouse, `shift` + right click; a session in its own window has Copy, Paste and Close only). Panes
+  you are not in are dimmed. In a split, `exit` closes its pane; one that failed or lost the
+  connection stays, and reconnects in its place. Connecting from the list still goes to a session
+  that is running. Splits are not remembered: after `omaremote restart` the sessions come back as
+  separate tabs.
 - **Reconnects by itself** (*Reconnect*, on by default): when a working connection drops (the host
   restarts, you move from cable to wifi), ssh is started again in the same terminal, the screen and
   scrollback kept, with growing pauses for up to 10 minutes; `Enter` tries at once. It is a new

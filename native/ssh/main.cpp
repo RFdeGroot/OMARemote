@@ -28,7 +28,8 @@
 // selection goes to the desktop's primary selection and a middle click pastes that (Ghostty's copy-on-select and
 // middle-click-action, `copyOnSelect` and `middleClick`), shift+page up/down and the wheel scroll back, shift+home/end go to the top and
 // bottom, ctrl+shift+up/down jump between prompts, ctrl+shift+f (the view's find bar) searches. Remote programs that ask for the
-// mouse (htop, vim with mouse=a) get it; shift+drag still selects. Ctrl+= / ctrl+- / ctrl+0 zoom the text.
+// mouse (htop, vim with mouse=a) get it; shift+drag still selects. A right click the program does not get (always with
+// shift) asks the view for its menu (`menu` lines; `copy` and `paste` come back). Ctrl+= / ctrl+- / ctrl+0 zoom the text.
 
 #include "../common/link.hpp"
 
@@ -199,6 +200,7 @@ struct Session
 	int mouseX = 0, mouseY = 0;
 	bool mouseIn = false; // the pointer is over the view (`mouse` lines since the last `mouse-leave`)
 	bool linkClick = false; // the left button went down on a link: its release is ours too
+	bool menuClick = false; // the right press that opened the view's menu: its release too
 	// The view has the keyboard (`focus` / `blur`): programs that ask (mode 1004: vim, tmux) are
 	// told, and the cursor is a hollow block without it, as Ghostty's.
 	bool focused = true;
@@ -2106,6 +2108,19 @@ static void send_mouse(GhosttyMouseAction action, int button, int x, int y)
 
 static void mouse_button(int button, bool down, int x, int y)
 {
+	// A right click that is not the program's (none asks for the mouse, or shift is held) opens the
+	// view's menu; its release stays here too, also when shift was let go in between.
+	if (button == 2 && down && !program_mouse())
+	{
+		g.menuClick = true;
+		g.link.send("menu " + std::to_string(x) + ' ' + std::to_string(y) + (g.hasSelection ? " 1" : " 0"));
+		return;
+	}
+	if (button == 2 && !down && g.menuClick)
+	{
+		g.menuClick = false;
+		return;
+	}
 	// Ctrl+click on a link opens it (the view does, after its own check), as in Ghostty; the
 	// click goes nowhere else.
 	if (button == 1 && down && ctrl_held())
@@ -2354,6 +2369,11 @@ static void handle_line(const std::string& line)
 		if (w[1] != "-" && w[1].size() <= (oma::kMaxClipBytes + 2) / 3 * 4)
 			paste_text(unb64(w[1]));
 	}
+	// The right-click menu's Copy and Paste: as ctrl+shift+c and ctrl+shift+v.
+	else if (cmd == "copy")
+		copy_selection();
+	else if (cmd == "paste")
+		paste();
 	else if (cmd == "search" && w.size() >= 2)
 		set_needle(w[1] == "-" || w[1].size() > 4 * kMaxNeedleBytes ? std::string() : unb64(w[1]));
 	else if (cmd == "search-next" || cmd == "search-prev")

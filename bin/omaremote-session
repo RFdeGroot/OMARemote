@@ -3412,6 +3412,14 @@ def is_hotkey(conn):
     return bool(conn) and conn.get("openIn") == "hotkey" and conn.get("protocol") != "vnc"
 
 
+def hotkey_session(sessions, conn_id):
+    """The running session a hotkey connection's shortcut shows and hides, None without one. Of several
+    (SSH) the one that has the window, else the newest; sessions as list_sessions sorts them."""
+    running = [s for s in sessions if s.get("state") in ("connecting", "connected")
+               and s.get("connection") == conn_id]
+    return next((s for s in running if s.get("view") == "window"), running[0] if running else None)
+
+
 def fullscreen_mode(conn):
     """How an RDP connection set to Fullscreen opens: "screen" (Hyprland fullscreen, the bar
     hidden) or "window" (maximised, the bar stays), always in its own window, whatever its Open in
@@ -3513,13 +3521,12 @@ def toggle(name, show_only=False):
     if not conn or not is_hotkey(conn):
         return open_window(name)
     special = special_name(conn["id"])
-    running = [s for s in list_sessions() if s.get("state") in ("connecting", "connected")
-               and s.get("connection") == conn["id"]]
-    if not running:
+    shown = hotkey_session(list_sessions(), conn["id"])
+    if not shown:
         return open_window(conn["id"])  # its window places itself (place), shown
-    window = _session_window(running[0])
+    window = _session_window(shown)
     if window is None:
-        return open_window(conn["id"])  # in a tab: out into its window, which places itself
+        return open_window(shown["id"])  # in a tab: out into its window, which places itself
     action = hotkey_action(window, special, _hyprctl_json("activewindow"), _hyprctl_json("monitors"), show_only)
     if action == "hide":
         _toggle_special(special)
@@ -6428,6 +6435,10 @@ def list_sessions():
         s["hotkey"] = s.get("connection") in hotkeys
         sessions.append(s)
     sessions.sort(key=lambda s: s.get("started", 0), reverse=True)
+    # Of several running sessions only the one the shortcut acts on: `toggle` would not reach the others.
+    for s in sessions:
+        if s["hotkey"] and s.get("state") in ("connecting", "connected"):
+            s["hotkey"] = hotkey_session(sessions, s.get("connection")) is s
     return prune(sessions)
 
 
@@ -6465,6 +6476,21 @@ def session_socket(sid):
     return short
 
 
+def session_name(conn, sessions):
+    """What a new session is called: its connection's name; for a second SSH session to it beside a
+    running one "name (2)", with the lowest number no running one has."""
+    name = conn.get("name") or conn["host"]
+    if conn.get("protocol") != "ssh":
+        return name  # a reconnect briefly runs two: the new one takes the old one's place
+    taken = {s.get("name") for s in sessions
+             if s.get("connection") == conn["id"] and s.get("state") in ("connecting", "connected")}
+    number, free = 1, name
+    while free in taken:
+        number += 1
+        free = f"{name} ({number})"
+    return free
+
+
 def supervise(conn, sid, tab=None):
     """Runs detached: starts the session's client, follows its log, records state until it exits."""
     protocol = conn.get("protocol") or "rdp"
@@ -6473,7 +6499,7 @@ def supervise(conn, sid, tab=None):
     log_path = os.path.join(SESSIONS_DIR, sid + ".log")
     socket_path = session_socket(sid) if tab else None
     state = {
-        "id": sid, "connection": conn["id"], "name": conn.get("name") or conn["host"],
+        "id": sid, "connection": conn["id"], "name": session_name(conn, list_sessions()),
         "host": conn["host"], "protocol": conn.get("protocol", "rdp"), "state": "connecting",
         "stage": "Finding domain controller", "auth": None,
         "started": int(time.time()), "ended": 0, "pid": 0, "supervisor": os.getpid(),

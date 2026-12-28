@@ -68,15 +68,25 @@ ShellRoot {
         }
 
         // Test hook: OMAREMOTE_SNAPSHOT=<png> renders the window, saves it and quits;
-        // OMAREMOTE_ACTIONS (space separated, see Body.debugAction) drives it there first.
+        // OMAREMOTE_ACTIONS (space separated, see Body.debugAction) drives it there first;
+        // wait:<ms> lets the window catch up (a session showing up) before the ones after it.
         Timer {
+            id: drive
+            property var actions: String(Quickshell.env("OMAREMOTE_ACTIONS") || "").split(" ")
+            property int at: 0
             running: !!Quickshell.env("OMAREMOTE_SNAPSHOT")
             interval: 1500
             onTriggered: {
-                var actions = String(Quickshell.env("OMAREMOTE_ACTIONS") || "").split(" ")
-                for (var i = 0; i < actions.length; i++)
-                    if (actions[i] && body.item)
-                        body.item.debugAction(actions[i])
+                while (at < actions.length) {
+                    var action = actions[at++]
+                    if (action.indexOf("wait:") === 0) {
+                        interval = parseInt(action.slice(5))
+                        restart()
+                        return
+                    }
+                    if (action && body.item)
+                        body.item.debugAction(action)
+                }
                 snap.start()
             }
         }

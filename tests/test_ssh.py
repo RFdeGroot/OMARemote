@@ -1308,6 +1308,78 @@ class CopyOnSelect(unittest.TestCase):
 
 
 @unittest.skipUnless(os.path.exists(HELPER), "needs the native build")
+class RightClick(unittest.TestCase):
+    """A right click the program does not get asks the view for its menu (`menu x y selection`), and
+    the menu's Copy and Paste come back as `copy` and `paste`."""
+
+    session = Searching.session
+    CLICK = ["button 2 1 50 40", "button 2 0 50 40"]
+    SHIFT, UNSHIFT = "key 1 42 65505", "key 0 42 65505"
+    MOUSE = r"\033[?1000h\033[?1006h"
+
+    def menus(self, state):
+        return [line.decode() for line in state["said"] if line.split()[:1] == [b"menu"]]
+
+    @contextlib.contextmanager
+    def program(self, setup=""):
+        """`cat` in raw mode behind the terminal; yields (send, what it got, the menu lines, state)."""
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "out")
+            script = f"stty raw -echo; printf '{setup}alpha beta-gamma delta\\r\\n'; exec cat > {out}"
+            with self.session(script) as (send, search, status, row, state):
+                def got():
+                    status(0.8)
+                    with open(out, "rb") as f:
+                        return f.read()
+                yield send, got, lambda: self.menus(state), state
+
+    def test_a_plain_right_click_asks_for_the_menu(self):
+        with self.program() as (send, got, menus, state):
+            for line in self.CLICK:
+                send(line)
+            self.assertEqual((got(), menus()), (b"", ["menu 50 40 0"]))
+            # With something selected (a double click on a word) it says so.
+            for line in ["button 1 1 70 11", "button 1 0 70 11"] * 2 + self.CLICK:
+                send(line)
+            got()
+            self.assertEqual(menus()[-1], "menu 50 40 1")
+
+    def test_a_program_with_the_mouse_gets_it_and_no_menu_opens(self):
+        with self.program(self.MOUSE) as (send, got, menus, state):
+            for line in self.CLICK:
+                send(line)
+            data = got()
+            self.assertIn(b"\x1b[<2;", data)
+            self.assertEqual((data.count(b"\x1b[<"), menus()), (2, []))
+
+    def test_shift_gives_the_menu_and_the_program_nothing(self):
+        with self.program(self.MOUSE) as (send, got, menus, state):
+            for line in [self.SHIFT] + self.CLICK + [self.UNSHIFT]:
+                send(line)
+            self.assertNotIn(b"\x1b[<", got())
+            self.assertEqual(len(menus()), 1)
+            # Shift let go before the button: the release is still not the program's.
+            for line in [self.SHIFT, self.CLICK[0], self.UNSHIFT, self.CLICK[1]]:
+                send(line)
+            self.assertNotIn(b"\x1b[<", got())
+            self.assertEqual(len(menus()), 2)
+
+    def test_copy_and_paste_from_the_menu(self):
+        import base64
+        with self.program() as (send, got, menus, state):
+            for line in ["button 1 1 70 11", "button 1 0 70 11"] * 2:
+                send(line)
+            got()
+            state["said"].clear()
+            send("copy")
+            got()
+            self.assertIn(b"clip " + base64.b64encode(b"beta-gamma"), state["said"])
+            send("clip " + base64.b64encode(b"from the clipboard").decode())
+            send("paste")
+            self.assertEqual(got(), b"from the clipboard")
+
+
+@unittest.skipUnless(os.path.exists(HELPER), "needs the native build")
 class DesktopNotifications(unittest.TestCase):
     """OSC 9 (a body) and OSC 777 (notify;title;body) go to the view as `notify <title|-> <body>`,
     unless notifications=0 (Ghostty's desktop-notifications)."""

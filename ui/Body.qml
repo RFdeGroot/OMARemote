@@ -5,6 +5,7 @@ import Quickshell.Io
 import qs.Commons
 import "js/Format.js" as Format
 import "js/Limits.js" as Limits
+import "js/Splits.js" as Splits
 
 // The whole window: header with search, sidebar, connection list, and the detail or editor pane.
 // Keyboard first: every action has a key, listed in the status bar.
@@ -34,13 +35,20 @@ FocusScope {
     property bool deleteArmed: false
     property var logSession: null
 
-    // Tabs: "home" is the connections view; the rest are session ids, in the order opened.
+    // Tabs: "home" is the connections view. openTabs holds every session shown here, one view each;
+    // currentTab is the session with the keyboard: a tab's, or in a split the active pane's.
     property string currentTab: "home"
     property var openTabs: []
-    // Connection ids launched into a tab whose session has not shown up in the list yet.
+    // The tabs with two panes or more (SSH): {tree (js/Splits.js), active (the pane last used),
+    // zoomed}. A session in no tree is a tab by itself. Not stored: after a restart, separate tabs.
+    property var splits: []
+    // Launched into a tab and not yet in the session list, in the order asked for: {connection,
+    // known (the sessions there were then), at (ms), beside and dir (a split), replace (an ended pane
+    // reconnecting), cancelled}.
     property var pendingTabs: []
     // Connection id -> a reconnect under way (stepReplacing).
     property var replacing: ({})
+    property int viewsMade: 0 // session views created, for tests
     // Connection ids launched for an own window, waiting for their session like pendingTabs.
     property var pendingWindows: []
     // The connections list docked beside session tabs; the desktop resizes to the room left.
@@ -52,6 +60,54 @@ FocusScope {
         for (var i = 0; i < Sessions.sessions.length; i++)
             byId[Sessions.sessions[i].id] = Sessions.sessions[i]
         return root.openTabs.map(function (id) { return byId[id] }).filter(function (s) { return !!s })
+    }
+
+    function splitOf(id) {
+        for (var i = 0; i < splits.length; i++)
+            if (Splits.leaves(splits[i].tree).indexOf(id) >= 0)
+                return splits[i]
+        return null
+    }
+    // The sessions in the tab of this one.
+    function panesOf(id) {
+        var s = splitOf(id)
+        return s ? Splits.leaves(s.tree) : [id]
+    }
+    // The tab holding id gets this layout; one pane (or none) left is no split.
+    function setSplit(id, next) {
+        var out = splits.filter(function (x) { return Splits.leaves(x.tree).indexOf(id) < 0 })
+        var at = splits.indexOf(splitOf(id))
+        if (next && Splits.leaves(next.tree).length > 1)
+            out.splice(at < 0 ? out.length : at, 0, next)
+        splits = out
+    }
+    // [{ids, active}] in the tab bar's order: a tab stands where its first session does.
+    readonly property var tabGroups: {
+        var seen = {}
+        var out = []
+        for (var i = 0; i < openTabs.length; i++) {
+            var id = openTabs[i]
+            if (seen[id])
+                continue
+            var s = splitOf(id)
+            var ids = panesOf(id).filter(function (t) { return openTabs.indexOf(t) >= 0 })
+            for (var j = 0; j < ids.length; j++)
+                seen[ids[j]] = true
+            out.push({ ids: ids, active: s && ids.indexOf(s.active) >= 0 ? s.active : id })
+        }
+        return out
+    }
+    function groupIndex(id) {
+        for (var i = 0; i < tabGroups.length; i++)
+            if (tabGroups[i].ids.indexOf(id) >= 0)
+                return i
+        return -1
+    }
+    readonly property bool currentInSplit: currentTab !== "home" && splitOf(currentTab) !== null
+    // The dividers to draw between the panes shown (none while one is zoomed).
+    readonly property var currentDividers: {
+        var s = currentTab === "home" ? null : splitOf(currentTab)
+        return s && !s.zoomed ? Splits.dividers(s.tree, 0, 0, sessionArea.width, sessionArea.height, 1) : []
     }
 
     focus: true
@@ -256,8 +312,124 @@ FocusScope {
         }
         // Start the desktop at the size it will be shown at, in device pixels.
         var dpr = Sessions.monitorScale / 100
-        Sessions.launchInTab(c.id, Math.round(sessionArea.width * dpr), Math.round(sessionArea.height * dpr), Math.round(dpr * 100))
-        pendingTabs = pendingTabs.concat([c.id])
+        launchPending(c.id, sessionArea, { })
+    }
+
+    // A session launched into this window at the size it will be shown at (logical pixels), and the
+    // note of where it goes once it shows up (adoptTabs).
+    function launchPending(connectionId, size, entry) {
+        var dpr = Sessions.monitorScale / 100
+        var known = {}
+        for (var i = 0; i < Sessions.sessions.length; i++)
+            known[Sessions.sessions[i].id] = true
+        Sessions.launchInTab(connectionId, Math.round(size.width * dpr), Math.round(size.height * dpr), Math.round(dpr * 100))
+        pendingTabs = waiting().concat([Object.assign({ connection: connectionId, known: known, at: Date.now() }, entry)])
+    }
+    // A launch whose session never showed up (refused before it had a record) is forgotten, so that
+    // it cannot take a later session into its place.
+    function waiting() {
+        var since = Date.now() - 60000
+        return pendingTabs.filter(function (p) { return p.at >= since })
+    }
+
+    // Another session to an SSH tab's connection, in a tab of its own (the + after the tabs,
+    // ctrl+shift+t), also when the connection opens in a window otherwise. SSH only: a second RDP
+    // session would end the first.
+    function openAnother(s) {
+        var c = sshConnectionFor(s)
+        if (!c)
+            return
+        say("Connecting to " + (c.name || c.host) + " again…")
+        launchPending(c.id, sessionArea, { })
+    }
+    // The connection an SSH session's tab can open again, or null (then it said why, or did what
+    // the connection, edited since, calls for).
+    function sshConnectionFor(s) {
+        if (!s || s.protocol !== "ssh")
+            return null
+        var c = Store.get(s.connection)
+        if (!c) {
+            say("This connection was deleted: it cannot be opened again", true)
+            return null
+        }
+        // Edited to another protocol while this session ran: connect() has that one's rules.
+        if (c.protocol !== "ssh") {
+            connect(c.id)
+            return null
+        }
+        return c
+    }
+
+    // Ghostty's new_split (ctrl+shift+o right, ctrl+shift+e down): another session to the same host
+    // in a pane beside this one.
+    function splitPane(s, dir) {
+        if (!s || openTabs.indexOf(s.id) < 0 || (dir !== "row" && dir !== "column"))
+            return
+        var c = sshConnectionFor(s)
+        if (!c)
+            return
+        var sp = splitOf(s.id)
+        var next = Splits.split(sp ? sp.tree : s.id, s.id, dir, "new")
+        var all = Splits.rects(next, 0, 0, sessionArea.width, sessionArea.height, 1)
+        var tooSmall = function (r) { return r.width < Splits.minWidth || r.height < Splits.minHeight }
+        if (tooSmall(all["new"]) || tooSmall(all[s.id])) {
+            say("No room to split this pane")
+            return
+        }
+        if (sp && sp.zoomed)
+            setSplit(s.id, { tree: sp.tree, active: sp.active, zoomed: false })
+        say("Connecting to " + (c.name || c.host) + " again…")
+        launchPending(c.id, all["new"], { beside: s.id, dir: dir })
+    }
+
+    // An ended pane of a split: a new session in its place, the panel staying until it is there.
+    function reconnectPane(s) {
+        var c = Store.get(s.connection)
+        if (!c || c.protocol !== "ssh") {
+            closeTab(s.id)
+            connect(s.connection)
+            return
+        }
+        if (waiting().some(function (p) { return p.replace === s.id }))
+            return
+        var sp = splitOf(s.id)
+        var size = sp.zoomed && sp.active === s.id
+                   ? sessionArea : Splits.rects(sp.tree, 0, 0, sessionArea.width, sessionArea.height, 1)[s.id]
+        say("Reconnecting to " + (c.name || c.host) + "…")
+        launchPending(c.id, size, { replace: s.id })
+    }
+
+    // ctrl+alt+arrows: the keyboard to the pane that way.
+    function focusPane(direction) {
+        var s = splitOf(currentTab)
+        if (!s)
+            return
+        var all = Splits.rects(s.tree, 0, 0, sessionArea.width, sessionArea.height, 1)
+        var next = Splits.neighbour(all, currentTab, direction)
+        if (next)
+            showTab(next)
+    }
+    // super+ctrl+alt+shift+arrows: the divider that way.
+    function nudgePane(direction, px) {
+        var s = splitOf(currentTab)
+        if (s && !s.zoomed)
+            setSplit(currentTab, { tree: Splits.nudge(s.tree, currentTab, direction, px, sessionArea.width, sessionArea.height, 1),
+                                   active: s.active, zoomed: false })
+    }
+    function dragDivider(path, ratio) {
+        var s = splitOf(currentTab)
+        if (s)
+            setSplit(currentTab, { tree: Splits.setRatio(s.tree, path, ratio, sessionArea.width, sessionArea.height, 1),
+                                   active: s.active, zoomed: s.zoomed })
+    }
+    // ctrl+shift+enter: the active pane over the whole tab, and back.
+    function toggleZoom() {
+        var s = splitOf(currentTab)
+        if (s)
+            setSplit(currentTab, { tree: s.tree, active: currentTab, zoomed: !s.zoomed })
+    }
+    function tabSession(id) {
+        return tabSessions.filter(function (s) { return s.id === id })[0] || null
     }
 
     // A connection edited, imported or synced may now reach this computer, or no longer; coming
@@ -278,11 +450,44 @@ FocusScope {
     function showTab(id) {
         if (id !== "home" && openTabs.indexOf(id) < 0)
             openTabs = openTabs.concat([id])
+        // Another pane of a split: the tab remembers it, and a zoom ends (as in Ghostty).
+        var s = splitOf(id)
+        if (s && s.active !== id)
+            setSplit(id, { tree: s.tree, active: id, zoomed: false })
         currentTab = id
         if (id === "home")
             root.takeKeys()
     }
 
+    // Takes a session out of this window's tabs; the keyboard goes to the pane that takes its
+    // place, or else to the tab that does.
+    function dropTab(id) {
+        var at = groupIndex(id)
+        var s = splitOf(id)
+        var next = ""
+        if (s) {
+            var active = s.active === id ? Splits.successor(s.tree, id) : s.active
+            next = active
+            setSplit(id, { tree: Splits.remove(s.tree, id), active: active, zoomed: s.zoomed && s.active !== id })
+        }
+        openTabs = openTabs.filter(function (t) { return t !== id })
+        if (currentTab !== id)
+            return
+        if (!next)
+            next = tabGroups.length > 0 ? tabGroups[Math.max(0, Math.min(at, tabGroups.length - 1))].active : "home"
+        showTab(next)
+    }
+
+    // The tab's x and middle click: every pane of it.
+    function closeWholeTab(id) {
+        var ids = panesOf(id).filter(function (t) { return t !== currentTab })
+        if (panesOf(id).indexOf(currentTab) >= 0)
+            ids.push(currentTab)
+        for (var i = 0; i < ids.length; i++)
+            closeTab(ids[i])
+    }
+
+    // One session: a tab, or one pane of it.
     function closeTab(id) {
         var s = null
         for (var i = 0; i < tabSessions.length; i++)
@@ -300,13 +505,14 @@ FocusScope {
             if (r.shown === id)
                 Sessions.stop(r.old) // shown: the new one is this tab's, stopped below; the old ran behind it
         }
+        // A new session on its way into this pane goes too, as soon as it shows up.
+        pendingTabs = pendingTabs.map(function (p) {
+            return p.replace === id ? Object.assign({}, p, { cancelled: true }) : p
+        })
         // Closing a tab disconnects; the Windows session itself stays logged in.
         if (s && Sessions.isActive(s))
             Sessions.stop(s.id)
-        var at = openTabs.indexOf(id)
-        openTabs = openTabs.filter(function (t) { return t !== id })
-        if (currentTab === id)
-            showTab(openTabs.length > 0 ? openTabs[Math.min(at, openTabs.length - 1)] : "home")
+        dropTab(id)
     }
 
     // ctrl+alt+o: the session leaves its tab for a window of its own (the window takes over the
@@ -323,16 +529,13 @@ FocusScope {
     }
 
     function popOut(id) {
-        var at = openTabs.indexOf(id)
-        if (at < 0)
+        if (openTabs.indexOf(id) < 0)
             return
         // Not while it reconnects: the swap needs the tab (it would leave a session in neither).
         for (var conn in replacing)
             if (replacing[conn].old === id || replacing[conn].shown === id)
                 return say("Reconnecting: move it to its own window once it is connected", true)
-        openTabs = openTabs.filter(function (t) { return t !== id })
-        if (currentTab === id)
-            showTab(openTabs.length > 0 ? openTabs[Math.min(at, openTabs.length - 1)] : "home")
+        dropTab(id)
         openWindow(id)
     }
 
@@ -362,10 +565,14 @@ FocusScope {
         return "unknown session: " + id
     }
 
+    // Tabs, not panes: a split is one, entered at its active pane.
+    function tabIds() {
+        return ["home"].concat(tabGroups.map(function (g) { return g.active }))
+    }
     function cycleTab(delta) {
-        var all = ["home"].concat(openTabs)
-        var at = Math.max(0, all.indexOf(currentTab))
-        showTab(all[(at + delta + all.length) % all.length])
+        var all = tabIds()
+        var at = currentTab === "home" ? 0 : groupIndex(currentTab) + 1
+        showTab(all[(Math.max(0, at) + delta + all.length) % all.length])
     }
 
     // An ended session: its tab closes and the connection starts again. A live one (ctrl+alt+r, or
@@ -375,8 +582,14 @@ FocusScope {
         if (!s)
             return
         if (!Sessions.isActive(s)) {
+            if (splitOf(s.id))
+                return reconnectPane(s)
             closeTab(s.id)
-            connect(s.connection)
+            // Beside another running session to it, connect() would only go to that one.
+            if (s.protocol === "ssh" && Sessions.activeFor(s.connection).length > 0)
+                openAnother(s)
+            else
+                connect(s.connection)
             return
         }
         var c = Store.get(s.connection)
@@ -391,6 +604,13 @@ FocusScope {
     }
 
     function replaceTab(from, to) {
+        var s = splitOf(from)
+        if (s)
+            setSplit(from, { tree: Splits.replace(s.tree, from, to), active: s.active === from ? to : s.active,
+                             zoomed: s.zoomed })
+        pendingTabs = pendingTabs.map(function (p) {
+            return p.beside === from ? Object.assign({}, p, { beside: to }) : p
+        })
         openTabs = openTabs.map(function (t) { return t === from ? to : t })
         if (currentTab === from)
             showTab(to)
@@ -991,7 +1211,7 @@ FocusScope {
         }
         // Alt+1…9 picks a tab by number: one row in the table, nine keys.
         if ((event.modifiers & Qt.AltModifier) && event.key >= Qt.Key_1 && event.key <= Qt.Key_9) {
-            var tabs = ["home"].concat(root.openTabs)
+            var tabs = root.tabIds()
             if (event.key - Qt.Key_1 < tabs.length)
                 root.showTab(tabs[event.key - Qt.Key_1])
             event.accepted = true
@@ -1176,12 +1396,23 @@ FocusScope {
                     Layout.fillHeight: true
                     clip: true
                     current: root.currentTab
-                    tabs: root.tabSessions.map(function (s) {
-                        return { id: s.id, title: Sessions.bellTitle(s.id, s.name), state: s.state, ringing: !!Sessions.ringing[s.id],
-                                 progress: Sessions.progress[s.id] || null }
-                    })
+                    // A split is one tab: the active pane's state, a ring from any pane, and its first
+                    // pane's name, which stays the same as you move between them.
+                    tabs: root.tabGroups.map(function (g) {
+                        var s = root.tabSession(g.active)
+                        if (!s)
+                            return null
+                        var rings = g.ids.filter(function (id) { return !!Sessions.ringing[id] })
+                        var progress = Sessions.progress[g.active] || null
+                        for (var i = 0; i < g.ids.length && !progress; i++)
+                            progress = Sessions.progress[g.ids[i]] || null
+                        return { id: s.id, title: Sessions.bellTitle(rings[0] || s.id, (root.tabSession(g.ids[0]) || s).name), state: s.state,
+                                 ringing: rings.length > 0, progress: progress, panes: g.ids.length }
+                    }).filter(function (t) { return !!t })
                     onPicked: function (id) { root.showTab(id) }
-                    onClosed: function (id) { root.closeTab(id) }
+                    onClosed: function (id) { root.closeWholeTab(id) }
+                    canAdd: root.currentIsSsh
+                    onAdded: function (x, y) { root.openAddMenu(x, y) }
                 }
                 Rectangle {
                     Layout.preferredWidth: Theme.chrome - 6
@@ -1449,9 +1680,10 @@ FocusScope {
 
                 // One view per open tab, kept alive while hidden so switching is instant. Loaded by
                 // URL so a missing native plugin breaks only the tabs, not the whole window.
+                // ScriptModel: a split, a close or a new tab leaves the other views as they are.
                 Repeater {
                     id: tabViews
-                    model: root.openTabs
+                    model: ScriptModel { values: root.openTabs }
                     delegate: Loader {
                         id: tabLoader
                         required property string modelData
@@ -1461,13 +1693,37 @@ FocusScope {
                                     return root.tabSessions[i]
                             return null
                         }
-                        anchors.fill: parent
-                        visible: root.currentTab === modelData
-                        focus: visible
+                        // Its place in the split (none: the whole area), kept while the tab is
+                        // hidden so that switching to it is instant.
+                        readonly property var split: { root.splits; return root.splitOf(modelData) }
+                        readonly property bool zoomed: !!split && split.zoomed && split.active === modelData
+                        readonly property var rect: !split || zoomed ? null
+                            : Splits.rects(split.tree, 0, 0, sessionArea.width, sessionArea.height, 1)[modelData]
+                        x: rect ? rect.x : 0
+                        y: rect ? rect.y : 0
+                        width: rect ? rect.width : sessionArea.width
+                        height: rect ? rect.height : sessionArea.height
+                        readonly property bool onScreen: {
+                            if (root.currentTab === modelData)
+                                return true
+                            var s = root.currentTab === "home" ? null : root.splitOf(root.currentTab)
+                            return !!s && !s.zoomed && Splits.leaves(s.tree).indexOf(modelData) >= 0
+                        }
+                        visible: onScreen
+                        focus: root.currentTab === modelData
+                        // A click in a pane, or its view getting the keyboard any other way.
+                        onActiveFocusChanged: if (activeFocus && visible && root.currentTab !== modelData
+                                                  && root.panesOf(root.currentTab).indexOf(modelData) >= 0)
+                            root.showTab(modelData)
+                        property int made: 0 // for tests: which creation this view was
                         source: Qt.resolvedUrl("SessionView.qml")
                         onLoaded: {
+                            made = ++root.viewsMade
                             item.session = Qt.binding(function () { return tabLoader.session })
+                            item.pane = Qt.binding(function () { return tabLoader.split !== null })
+                            item.shown = Qt.binding(function () { return tabLoader.onScreen && root.currentTab !== "home" })
                             item.current = Qt.binding(function () { return root.currentTab === tabLoader.modelData })
+                            item.menuRequested.connect(function (x, y, selection) { root.openPaneMenu(x, y, selection) })
                             item.reconnectRequested.connect(function () { root.reconnect(tabLoader.session) })
                             item.closeRequested.connect(function () { root.closeTab(tabLoader.modelData) })
                             item.navigate.connect(function (where) {
@@ -1475,6 +1731,11 @@ FocusScope {
                                 else if (where === "quick") root.openQuick("")
                             else if (where === "window") root.popOut(tabLoader.modelData)
                             else if (where === "tab") return
+                                else if (where === "another") root.openAnother(tabLoader.session)
+                                else if (where.indexOf("split:") === 0) root.splitPane(tabLoader.session, where.slice(6))
+                                else if (where.indexOf("pane:") === 0) root.focusPane(where.slice(5))
+                                else if (where.indexOf("nudge:") === 0) root.nudgePane(where.split(":")[1], parseInt(where.split(":")[2]))
+                                else if (where === "zoom") root.toggleZoom()
                                 else if (where === "home") root.showTab("home")
                                 else root.cycleTab(where === "next" ? 1 : -1)
                             })
@@ -1502,6 +1763,43 @@ FocusScope {
                         }
                     }
                 }
+
+                // The lines between a split's panes, dragged to resize. The model is a count, so a
+                // drag keeps the item (and its grab) while the divider moves.
+                Repeater {
+                    model: root.currentDividers.length
+                    delegate: Rectangle {
+                        id: divider
+                        required property int index
+                        readonly property var at: root.currentDividers[index] || null
+                        readonly property bool upright: !!at && at.dir === "row"
+                        visible: !!at
+                        x: at ? at.x : 0
+                        y: at ? at.y : 0
+                        width: at ? at.width : 0
+                        height: at ? at.height : 0
+                        z: 2
+                        color: Theme.hairline
+                        MouseArea {
+                            anchors.fill: parent
+                            anchors.leftMargin: divider.upright ? -4 : 0
+                            anchors.rightMargin: divider.upright ? -3 : 0
+                            anchors.topMargin: divider.upright ? 0 : -4
+                            anchors.bottomMargin: divider.upright ? 0 : -3
+                            hoverEnabled: true
+                            preventStealing: true
+                            cursorShape: divider.upright ? Qt.SplitHCursor : Qt.SplitVCursor
+                            onPositionChanged: function (mouse) {
+                                if (!pressed || !divider.at)
+                                    return
+                                var p = mapToItem(sessionArea, mouse.x, mouse.y)
+                                var a = divider.at.area
+                                root.dragDivider(divider.at.path, divider.upright ? (p.x - a.x) / (a.width - 1)
+                                                                                  : (p.y - a.y) / (a.height - 1))
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1515,10 +1813,13 @@ FocusScope {
                 : "connections.json could not be read: nothing is saved until it can be")
             noticeIsError: root.notice ? root.noticeIsError : Store.broken
             hints: root.currentTab !== "home" && root.currentEnded
-                       ? [["⏎", "reconnect"], ["l", "log"], ["w", "close tab"], ["ctrl+alt+home", "connections"],
-                          ["ctrl+alt+pgup/pgdn", "tabs"], ["ctrl+alt+k", "keys"]]
-                 : root.currentTab !== "home" ? [["ctrl+alt+home", "connections"], ["ctrl+alt+pgup/pgdn", "tabs"], ["ctrl+alt+w", "close tab"]]
-                                                .concat(root.currentIsSsh ? [["ctrl+shift+c/v", "copy/paste"]]
+                       ? [["⏎", "reconnect"], ["l", "log"], ["w", root.currentInSplit ? "close pane" : "close tab"],
+                          ["ctrl+alt+home", "connections"], ["ctrl+alt+pgup/pgdn", "tabs"]]
+                          .concat(root.currentInSplit ? [["ctrl+alt+arrows", "panes"]] : [], [["ctrl+alt+k", "keys"]])
+                 : root.currentTab !== "home" ? [["ctrl+alt+home", "connections"], ["ctrl+alt+pgup/pgdn", "tabs"],
+                                                 ["ctrl+alt+w", root.currentInSplit ? "close pane" : "close tab"]]
+                                                .concat(root.currentIsSsh ? [["ctrl+shift+c/v", "copy/paste"], ["ctrl+shift+o/e", "split"]]
+                                                                              .concat(root.currentInSplit ? [["ctrl+alt+arrows", "panes"]] : [])
                                                         : root.currentIsGliff ? [Format.gliffKeyHint(Sessions.capturedSession === root.currentTab)]
                                                         : [["ctrl+alt+end", "ctrl+alt+del"]])
                                                 .concat([["ctrl+alt+⏎", "fullscreen"], ["ctrl+alt+o", "own window"], ["ctrl+alt+p", root.pinned ? "unpin" : "pin"], ["ctrl+alt+k", "keys"]])
@@ -1873,6 +2174,14 @@ FocusScope {
         }
     }
 
+    ActionMenu {
+        id: actionMenu
+        anchors.fill: parent
+        z: 97
+        onChosen: function (action, target) { root.menuChosen(action, target) }
+        onClosed: root.refocus()
+    }
+
     // The keymap sheet covers the whole window.
     KeymapSheet {
         id: keymapSheet
@@ -1889,6 +2198,62 @@ FocusScope {
                 root.refocus()
         }
     }
+
+    // The right-click menu of a terminal, at the pointer (window coordinates).
+    function openPaneMenu(x, y, hasSelection) {
+        var s = tabSession(currentTab)
+        if (!s || s.protocol !== "ssh")
+            return
+        var at = actionMenu.mapFromItem(null, x, y)
+        actionMenu.open(at.x, at.y, [
+            { action: "copy", label: "Copy", cap: Keymap.cap("ctrl+shift+c"), enabled: hasSelection },
+            { action: "paste", label: "Paste", cap: Keymap.cap("ctrl+shift+v") },
+            { separator: true },
+            { action: "split:row", label: "Split right", cap: Keymap.cap("ctrl+shift+o") },
+            { action: "split:column", label: "Split down", cap: Keymap.cap("ctrl+shift+e") },
+            { action: "another", label: "New tab to " + connectionName(s), cap: Keymap.cap("ctrl+shift+t") },
+            { separator: true },
+            { action: "close", label: splitOf(s.id) ? "Close pane" : "Close tab", cap: Keymap.cap("ctrl+alt+w") }
+        ], s.id)
+    }
+    // The + after the tabs.
+    function openAddMenu(x, y) {
+        var s = tabSession(currentTab)
+        if (!s || s.protocol !== "ssh")
+            return
+        var at = actionMenu.mapFromItem(null, x, y)
+        actionMenu.open(at.x, at.y, [
+            { action: "another", label: "New tab to " + connectionName(s), cap: Keymap.cap("ctrl+shift+t") },
+            { action: "split:row", label: "Split right", cap: Keymap.cap("ctrl+shift+o") },
+            { action: "split:column", label: "Split down", cap: Keymap.cap("ctrl+shift+e") },
+            { action: "quick", label: "Other connection…", cap: Keymap.cap("ctrl+alt+n") }
+        ], s.id)
+    }
+    // The connection's own name, not the session's ("web (2)").
+    function connectionName(s) {
+        var c = Store.get(s.connection)
+        return c ? (c.name || c.host) : s.name
+    }
+    function menuChosen(action, sessionId) {
+        if (action === "quick")
+            return openQuick("")
+        var s = tabSession(sessionId)
+        if (!s || openTabs.indexOf(sessionId) < 0)
+            return
+        var view = tabViews.itemAt(openTabs.indexOf(sessionId))
+        if (action === "another")
+            openAnother(s)
+        else if (action === "close")
+            closeTab(s.id)
+        else if (action.indexOf("split:") === 0)
+            splitPane(s, action.slice(6))
+        else if (view && view.item && action === "copy")
+            view.item.copy()
+        else if (view && view.item && action === "paste")
+            view.item.paste()
+    }
+    // Another tab while it is open (a notification's click): the menu goes.
+    onCurrentTabChanged: if (actionMenu.opened) actionMenu.close()
 
     // Puts focus back where it belongs after an overlay: the current session, or the open editor.
     function refocus() {
@@ -2029,9 +2394,8 @@ FocusScope {
     // Gives every live tab session a tab: ones just launched (and switches to them), and on
     // startup the ones still running from before, which reattach.
     function adoptTabs() {
-        var pending = pendingTabs.slice()
         var add = []
-        var focus = ""
+        var fresh = []
         var windows = pendingWindows.slice()
         for (var i = 0; i < Sessions.sessions.length; i++) {
             var s = Sessions.sessions[i]
@@ -2047,21 +2411,54 @@ FocusScope {
             }
             if (s.view === "window")
                 continue
-            var waited = pending.indexOf(s.connection)
-            if (waited >= 0) {
-                pending.splice(waited, 1)
+            fresh.push(s)
+            if (!ready && Sessions.isActive(s)
+                    && !pendingTabs.some(function (p) { return p.connection === s.connection && !p.known[s.id] }))
                 add.push(s.id)
-                focus = s.id
-            } else if (!ready && Sessions.isActive(s)) {
-                add.push(s.id)
-            }
         }
-        if (add.length === 0)
+        if (add.length > 0)
+            openTabs = openTabs.concat(add)
+        // The list is newest first, the launches were asked for oldest first.
+        for (var j = fresh.length - 1; j >= 0; j--)
+            placePending(fresh[j])
+    }
+
+    // A session that shows up goes where the oldest launch of its connection asked for it.
+    function placePending(s) {
+        pendingTabs = waiting()
+        var at = -1
+        for (var i = 0; i < pendingTabs.length && at < 0; i++)
+            if (pendingTabs[i].connection === s.connection && !pendingTabs[i].known[s.id])
+                at = i
+        if (at < 0 || openTabs.indexOf(s.id) >= 0)
             return
-        pendingTabs = pending
-        openTabs = openTabs.concat(add)
-        if (focus)
-            showTab(focus)
+        var p = pendingTabs[at]
+        var rest = pendingTabs.slice()
+        rest.splice(at, 1)
+        pendingTabs = rest
+        if (p.cancelled) {
+            if (Sessions.isActive(s))
+                Sessions.stop(s.id)
+            return
+        }
+        if (p.replace && openTabs.indexOf(p.replace) >= 0) {
+            replaceTab(p.replace, s.id)
+            return
+        }
+        // Its pane gone meanwhile: a tab like any other.
+        if (p.beside && openTabs.indexOf(p.beside) >= 0) {
+            var sp = splitOf(p.beside)
+            var panes = panesOf(p.beside)
+            var after = Math.max.apply(null, panes.map(function (t) { return openTabs.indexOf(t) }))
+            setSplit(p.beside, { tree: Splits.split(sp ? sp.tree : p.beside, p.beside, p.dir, s.id),
+                                 active: s.id, zoomed: false })
+            var list = openTabs.slice()
+            list.splice(after + 1, 0, s.id)
+            openTabs = list
+        } else {
+            openTabs = openTabs.concat([s.id])
+        }
+        showTab(s.id)
     }
 
     // Driven by the snapshot hook in boot/shell.qml: new, edit, down, connect, filter:<f>, query:<q>,
@@ -2073,6 +2470,43 @@ FocusScope {
         else if (a === "edit") startEdit()
         else if (a === "down") move(1)
         else if (a === "connect") connect()
+        else if (a === "another") openAnother(tabSession(currentTab))
+        else if (parts[0] === "split") splitPane(tabSession(currentTab), parts[1] === "down" ? "column" : "row")
+        else if (parts[0] === "pane") focusPane(parts[1])
+        else if (parts[0] === "nudge") nudgePane(parts[1], 10)
+        else if (parts[0] === "divider") dragDivider(parts[1] || "", parseFloat(parts[2]))
+        else if (a === "zoom") toggleZoom()
+        else if (a === "closepane") closeTab(currentTab)
+        else if (a === "closewhole") closeWholeTab(currentTab)
+        else if (a === "next" || a === "previous") cycleTab(a === "next" ? 1 : -1)
+        else if (a === "addmenu") tabBar.pressAdd()
+        else if (parts[0] === "menu") {
+            // A right click in the middle of the pane; menu:selection as with text selected.
+            var shownView = tabViews.itemAt(openTabs.indexOf(currentTab))
+            if (shownView && shownView.item) {
+                var mid = shownView.item.mapToItem(null, shownView.item.width / 2, shownView.item.height / 2)
+                openPaneMenu(mid.x, mid.y, parts[1] === "selection")
+            }
+        }
+        // A view given the keyboard, as a click in its pane does.
+        else if (parts[0] === "grab") tabViews.itemAt(openTabs.indexOf(parts[1])).item.focusDesktop()
+        else if (parts[0] === "choose") actionMenu.choose(parts.slice(1).join(":"))
+        // For tests: what is open and where it is drawn, on one line.
+        else if (parts[0] === "state") {
+            var views = []
+            for (var v = 0; v < openTabs.length; v++) {
+                var l = tabViews.itemAt(v)
+                views.push({ id: l.modelData, visible: l.visible, x: l.x, y: l.y, width: l.width, height: l.height,
+                             current: !!l.item && l.item.current, pane: !!l.item && l.item.pane,
+                             made: l.made, focus: l.activeFocus })
+            }
+            console.log("STATE " + parts[1] + " " + JSON.stringify({
+                tabs: openTabs, current: currentTab, views: views, made: viewsMade, menu: actionMenu.opened, items: actionMenu.items.map(function (i) { return i.label || "" }),
+                splits: splits, groups: tabGroups, pending: pendingTabs.length,
+                bar: tabBar.tabs.map(function (t) { return [t.id, t.title, t.panes, t.ringing] }),
+                area: [sessionArea.width, sessionArea.height] }))
+        }
+        else if (a === "reconnect") reconnect(tabSession(currentTab))
         else if (a === "delete") deleteSelected()
         else if (a === "log") showLog()
         else if (a === "keys") keymapSheet.open()
@@ -2125,8 +2559,8 @@ FocusScope {
         else if (a === "save") (editingGroup ? groupEditor : editingCredential ? credentialEditor : editor).save()
         else if (parts[0] === "cred") openCredential(parts[1] === "new" ? "" : parts[1])
         else if (a === "pin") togglePinned()
-        // A session tab with no session behind it (glass tests: the area around a remote desktop).
-        else if (parts[0] === "tab") { openTabs = openTabs.concat([parts[1]]); currentTab = parts[1] }
+        // A session's tab, or one with no session behind it (glass tests: the area around a remote desktop).
+        else if (parts[0] === "tab") showTab(parts[1])
         else if (a === "popout") popOut(currentTab)
         else if (parts[0] === "run") runAction(parts[1])
         else if (parts[0] === "update") { Updates.latest = parts.slice(1).join(":"); Updates.newer = true }

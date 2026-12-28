@@ -32,6 +32,7 @@ OmaremoteMark 1.0 OmaremoteMark.qml
 Wordmark 1.0 Wordmark.qml
 AboutCard 1.0 AboutCard.qml
 GroupPicker 1.0 GroupPicker.qml
+ActionMenu 1.0 ActionMenu.qml
 singleton Hotkeys 1.0 Hotkeys.qml
 ShortcutField 1.0 ShortcutField.qml
 QuickConnectCard 1.0 QuickConnectCard.qml

@@ -288,6 +288,16 @@ FocusScope {
             onReconnectRequested: root.reconnect()
             // ctrl+alt+w, or Close on an ended session: as the close key, it disconnects.
             onCloseRequested: { root.closing(); if (root.host) root.host.quit() }
+            // A terminal's right click: Copy, Paste and Close (tabs and splits are the manager's).
+            onMenuRequested: function (x, y, hasSelection) {
+                var at = paneMenu.mapFromItem(null, x, y)
+                paneMenu.open(at.x, at.y, [
+                    { action: "copy", label: "Copy", cap: Keymap.cap("ctrl+shift+c"), enabled: hasSelection },
+                    { action: "paste", label: "Paste", cap: Keymap.cap("ctrl+shift+v") },
+                    { separator: true },
+                    { action: "close", label: "Close", cap: Keymap.cap("ctrl+alt+w") }
+                ], "")
+            }
         }
 
         StatusBar {
@@ -302,6 +312,21 @@ FocusScope {
                     : root.session && root.session.protocol === "gliff" ? Format.gliffKeyHint(Sessions.capturedSession === root.session.id)
                     : ["ctrl+alt+end", "ctrl+alt+del"],
                     ["ctrl+alt+home", "to connections"], [Sessions.closeKey, "disconnect"]])
+        }
+    }
+
+    ActionMenu {
+        id: paneMenu
+        anchors.fill: parent
+        z: 50
+        onClosed: view.focusDesktop()
+        onChosen: function (action) {
+            if (action === "copy")
+                view.copy()
+            else if (action === "paste")
+                view.paste()
+            else if (action === "close")
+                view.closeRequested()
         }
     }
 
