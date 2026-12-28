@@ -3104,6 +3104,20 @@ def _end_group(p, sig):
         pass
 
 
+def _stop_group(p):
+    """TERM to p's group, and KILL after a short grace: without it the wait for p has no limit, and
+    a child that ignores TERM stays. p is not waited for before the KILL: its number names the group."""
+    if p.returncode is not None:
+        return
+    _end_group(p, signal.SIGTERM)
+    try:
+        until = time.monotonic() + OMARCHY_GRACE
+        while not os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) and time.monotonic() < until:
+            time.sleep(0.05)
+    finally:
+        _end_group(p, signal.SIGKILL)
+
+
 def capped_output(cmd, limit, timeout, check=False):
     """cmd's stdout as text, read as it comes: more than limit bytes raises ValueError, more than
     timeout seconds subprocess.TimeoutExpired; either way the program is killed, with whatever it
@@ -3890,6 +3904,7 @@ OMARCHY_ICON_TEMPLATE = "omaremote.svg.tpl"
 OMARCHY_ICON_STATE = os.path.join(CONFIG_DIR, "omarchy-icons.json")  # hashes of what was written; redraw
 OMARCHY_ICON_MAX = 64 << 10
 OMARCHY_TIMEOUT = 10
+OMARCHY_GRACE = 2  # seconds a tool past its time gets to clean up after TERM
 
 
 # As omarchy-theme-set-templates derives the icon colours; a fixed text, nothing is put into it.
@@ -3928,7 +3943,13 @@ def _icon_dest(name):
 
 def _icon_there(path):
     """The bytes of the file at a template's place; None when nothing is there. ValueError for what
-    is the user's whatever it holds: a symlink (also dangling), a FIFO, a folder, a huge file."""
+    is the user's whatever it holds: a symlink (also dangling), a FIFO, a folder, a huge file; and
+    anything in a set folder that is the user's."""
+    folder = os.path.dirname(path)
+    # A linked icons or set folder leads elsewhere, and a set that is a git clone (`omarchy icons
+    # install`) would refuse to update over our file. Links higher up (dotfiles) are fine.
+    if os.path.islink(os.path.dirname(folder)) or os.path.islink(folder) or os.path.lexists(os.path.join(folder, ".git")):
+        raise ValueError("the user's icon set folder")
     try:
         st = os.lstat(path)
     except FileNotFoundError:
@@ -3986,7 +4007,7 @@ def _redraw_icons(omarchy):
                 except BaseException:
                     # TERM: Omarchy's script removes its scratch folder. Each icon is renamed into
                     # place whole, so a draw cut short leaves none half written.
-                    _end_group(p, signal.SIGTERM)
+                    _stop_group(p)
                     raise
             if p.returncode:
                 raise subprocess.CalledProcessError(p.returncode, cmd)

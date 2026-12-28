@@ -52,7 +52,8 @@ can write the sync folder), and **another account** on the same machine.
   them (`write_user_file`); never a read-only file (`user_file_writable`); atomically.
 - **Files of our own in another program's folder** (the icon templates in `~/.config/omarchy/icons`):
   only under our own name, only where nothing is or our unchanged copy is (its hash), never through
-  or over a symlink; taken away by `--uninstall` under the same rule.
+  or over a symlink at the icons folder or below, and never into a set that is a git clone; taken
+  away by `--uninstall` under the same rule.
 - **Config we change outside our own files** (`~/.ssh/config`, `hyprland.lua`): opt-in only, backed
   up first, a marked block removed exactly, nothing written while the config reports errors, and
   undone when the change breaks it.
@@ -234,7 +235,8 @@ an audit after two sync findings in a row found six more), and add the class her
 - **A deadline ends everything that was started, not only the first process.** `capped_output` killed
   the `bash` it ran and left the pipeline inside it behind; the window asks again at every theme
   switch, so a hung Omarchy tool would have piled up. What runs under a deadline leads a session of
-  its own and the whole group is ended. (0.13.0 review, before release)
+  its own and the whole group is ended. A polite TERM needs a KILL after a short grace, or the wait
+  after it has no limit. (0.13.0 review, before release)
 - **A path or name from the environment may not be UTF-8.** Python holds such bytes as surrogates,
   and writing them to a session process's config raised in the middle of a launch. Check that a value
   encodes where it is accepted. (0.13.0 review, before release)

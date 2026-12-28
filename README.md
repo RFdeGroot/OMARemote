@@ -133,8 +133,10 @@ makepkg -si                  # installs the build tools and dependencies, builds
 
 #### Removing
 
-`sudo pacman -R omaremote`. Your connections stay in `~/.config/omaremote`, and saved passwords in
-the keyring.
+Run `omaremote-session omarchy-icons --remove` first: it takes the icon templates out of
+`~/.config/omarchy/icons` (one you edited stays). Omarchy clears the drawn icon itself at the next
+theme or icon set change. Then `sudo pacman -R omaremote`. Your connections stay in
+`~/.config/omaremote`, and saved passwords in the keyring.
 
 ### From a checkout (development)
 

@@ -13,26 +13,37 @@ apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 icons="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
 mode="${1:-install}"
 
+# Ours: a link to this checkout's icon, or a dangling one of a checkout that has moved.
+our_icon_link() { # <checkout> <link>
+  local file=share/icons/hicolor/scalable/apps/omaremote.svg target real
+  [[ -L $2 ]] || return 1
+  real="$(cd -P "$1" && pwd)"
+  target="$(readlink "$2")"
+  [[ $target == "$1/$file" || $target == "$real/$file" || (! -e $2 && $target == */"$file") ]]
+}
+
 # The fallback icon, only where nothing is or our own link is: Omarchy links the icon drawn in the
 # theme's colours there (omaremote-session omarchy-icons), and a user may have put their own.
 link_icon() { # <checkout> <icons folder>
-  local file=share/icons/hicolor/scalable/apps/omaremote.svg link="$2/omaremote.svg" target real
-  real="$(cd -P "$1" && pwd)"
+  local file=share/icons/hicolor/scalable/apps/omaremote.svg link="$2/omaremote.svg"
   if [[ -L $link ]]; then
-    target="$(readlink "$link")"
-    # Ours: this checkout's, or a dangling one of a checkout that has moved.
-    [[ $target == "$1/$file" || $target == "$real/$file" || (! -e $link && $target == */"$file") ]] || return 0
+    our_icon_link "$1" "$link" || return 0
   elif [[ -e $link ]]; then
     return 0
   fi
-  ln -sfn "$real/$file" "$link"
+  ln -sfn "$(cd -P "$1" && pwd)/$file" "$link"
 }
 
 if [[ $mode == --uninstall ]]; then
   # The templates still as OMARemote wrote them go too; an edited one stays.
   python3 "$src/bin/omaremote-session" omarchy-icons --remove || true
   rm -f "$bin/omaremote" "$bin/omaremote-session" "$apps/omaremote.desktop"
-  [[ ! -L $icons/omaremote.svg ]] || rm -f "$icons/omaremote.svg"
+  # The icon link too, when it is ours or Omarchy's to the icon it drew; the user's own stays.
+  link="$icons/omaremote.svg"
+  if our_icon_link "$src" "$link" ||
+     [[ -L $link && $(readlink "$link") == "$HOME/.local/state/omarchy/current/icons/omaremote.svg" ]]; then
+    rm -f "$link"
+  fi
   echo "Removed. Saved connections stay in ~/.config/omaremote."
   exit 0
 fi

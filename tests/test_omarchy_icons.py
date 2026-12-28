@@ -6,10 +6,12 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -182,6 +184,40 @@ class Templates(Home):
         self.assertFalse(os.path.exists(self.dest()))
         self.assertEqual(read(self.dest("arcade")), "edited")
 
+    def test_a_linked_set_folder_gets_nothing(self):
+        os.makedirs(self.path("elsewhere"))
+        os.makedirs(os.path.dirname(os.path.dirname(self.dest())))
+        os.symlink(self.path("elsewhere"), os.path.dirname(self.dest()))
+        self.ok()
+        self.assertEqual(os.listdir(self.path("elsewhere")), [])
+        self.assertEqual(read(self.dest("arcade")), template("arcade"))
+
+    def test_a_linked_icons_folder_gets_nothing(self):
+        os.makedirs(self.path("elsewhere"))
+        os.symlink(self.path("elsewhere"), self.path(".config", "omarchy", "icons"))
+        self.ok()
+        self.assertEqual(os.listdir(self.path("elsewhere")), [])
+        self.assertEqual(self.calls(), [])
+
+    def test_a_linked_omarchy_folder_is_fine(self):
+        os.rmdir(self.path(".config", "omarchy"))
+        os.makedirs(self.path("dotfiles"))
+        os.symlink(self.path("dotfiles"), self.path(".config", "omarchy"))
+        self.ok()
+        self.assertEqual(read(self.dest()), template("papercraft"))
+
+    def test_a_cloned_set_gets_nothing(self):
+        os.makedirs(os.path.join(os.path.dirname(self.dest()), ".git"))
+        self.ok()
+        self.assertFalse(os.path.exists(self.dest()))
+        self.assertEqual(read(self.dest("arcade")), template("arcade"))
+
+    def test_remove_leaves_a_cloned_set_alone(self):
+        os.makedirs(os.path.join(os.path.dirname(self.dest()), ".git"))
+        write(self.dest(), template("papercraft"))
+        self.ok("--remove")
+        self.assertEqual(read(self.dest()), template("papercraft"))
+
 
 class CheckoutLink(Home):
     """The link install.sh makes from a checkout sits where Omarchy wants its own."""
@@ -235,7 +271,8 @@ class CheckoutLink(Home):
 
 class InstallScript(Home):
     def link_icon(self):
-        script = 'set -euo pipefail; source <(sed -n "/^link_icon()/,/^}/p" "$1/install.sh"); link_icon "$1" "$2"'
+        script = ('set -euo pipefail; source <(sed -n "/^our_icon_link()/,/^}/p;/^link_icon()/,/^}/p" "$1/install.sh");'
+                  ' link_icon "$1" "$2"')
         subprocess.run(["bash", "-c", script, "bash", REPO, os.path.dirname(self.link)], check=True,
                        env=self.env(), timeout=10)
 
@@ -256,11 +293,32 @@ class InstallScript(Home):
         self.link_icon()
         self.assertEqual(read(self.link), "mine")
 
+    def uninstall(self):
+        subprocess.run([os.path.join(REPO, "install.sh"), "--uninstall"], env=self.env(), check=True,
+                       capture_output=True, timeout=30)
+
+    def relink(self, target):
+        os.makedirs(os.path.dirname(self.link), exist_ok=True)
+        if os.path.lexists(self.link):
+            os.unlink(self.link)
+        os.symlink(target, self.link)
+
+    def test_uninstall_keeps_a_link_to_the_users_own_icon(self):
+        self.relink(self.path("drawn.svg"))
+        self.uninstall()
+        self.assertEqual(os.readlink(self.link), self.path("drawn.svg"))
+
+    def test_uninstall_removes_our_link(self):
+        for target in (FALLBACK, "/gone/share/icons/hicolor/scalable/apps/omaremote.svg"):
+            self.relink(target)
+            self.uninstall()
+            self.assertFalse(os.path.lexists(self.link), target)
+
     def test_uninstall_removes_the_link_and_our_templates(self):
         self.ok()
         write(self.dest("arcade"), "edited")
-        subprocess.run([os.path.join(REPO, "install.sh"), "--uninstall"], env=self.env(), check=True,
-                       capture_output=True, timeout=30)
+        self.relink(self.path(".local", "state", "omarchy", "current", "icons", "omaremote.svg"))  # Omarchy's
+        self.uninstall()
         self.assertFalse(os.path.lexists(self.link))
         self.assertFalse(os.path.exists(self.dest()))
         self.assertEqual(read(self.dest("arcade")), "edited")
@@ -328,6 +386,36 @@ class HungOmarchy(unittest.TestCase):
         with mock.patch.object(session, "OMARCHY_TIMEOUT", 0.5):
             self.assertFalse(session._redraw_icons(omarchy))  # tried again at the next start
         self.assertTrue(self.ended(pidfile))
+
+    def redraw_a_stubborn_one(self, body):
+        """_redraw_icons on a stand-in that runs body; the number it wrote to the pid file is gone."""
+        pidfile, leader = os.path.join(self.dir, "pid"), os.path.join(self.dir, "leader")
+        omarchy = os.path.join(self.dir, "omarchy")
+        write(omarchy, f"#!/bin/sh\n[ $2 = current ] && echo Papercraft && exit\necho $$ > '{leader}'\n"
+                       + body.format(pidfile=pidfile))
+        os.chmod(omarchy, 0o755)
+        answers = []
+        with mock.patch.object(session, "OMARCHY_TIMEOUT", 0.5), \
+                mock.patch.object(session, "OMARCHY_GRACE", 0.5, create=True):
+            call = threading.Thread(target=lambda: answers.append(session._redraw_icons(omarchy)), daemon=True)
+            start = time.monotonic()
+            call.start()
+            call.join(5)
+            took = time.monotonic() - start
+            if call.is_alive():  # not waited for yet, so the number still names its group
+                os.killpg(int(read(leader)), signal.SIGKILL)
+                call.join(5)
+        gone = self.ended(pidfile)  # also kills what was left
+        self.assertLess(took, 5)
+        self.assertEqual(answers, [False])
+        self.assertTrue(gone)
+
+    def test_a_redraw_that_ignores_term(self):
+        self.redraw_a_stubborn_one("trap '' TERM\necho $$ > '{pidfile}'\n"
+                                   "i=0\nwhile [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\n")
+
+    def test_a_child_of_the_redraw_that_ignores_term(self):
+        self.redraw_a_stubborn_one("sh -c \"trap '' TERM; echo \\$\\$ > '{pidfile}'; exec sleep 60\" &\nwait\n")
 
 
 if __name__ == "__main__":
