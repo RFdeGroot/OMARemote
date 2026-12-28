@@ -5,12 +5,13 @@ Owns everything the UI should not: the FreeRDP command line, the keyring, and
 the lifetime of each session. A session is supervised by a detached process,
 so closing the window never closes a remote desktop.
 
-  omaremote-session launch <id|name> [--tab WxH@scale]
+  omaremote-session launch <id|name> [--tab WxH@scale] [--session <new session-id>]
                                           start a session (returns at once); --tab runs it for a
                                           tab in the UI, sized in device pixels
   omaremote-session list                 running and recent sessions, JSON
   omaremote-session paths                runtime paths the UI watches, JSON
-  omaremote-session stop <session-id>    disconnect a session
+  omaremote-session stop <session-id> [--wait]
+                                         disconnect a session (--wait: one just launched, once it is there)
   omaremote-session forget <session-id>  drop a finished session from the list
   omaremote-session args <id|name>       the FreeRDP arguments, password redacted
   omaremote-session secret set|clear|has [credential|gateway] <id>   keyring password (set reads stdin)
@@ -6715,7 +6716,14 @@ def parse_tab(spec):
     return {"width": int(m.group(1)), "height": int(m.group(2)), "scale": int(m.group(3) or 100)}
 
 
-def launch(key, tab=None):
+# The ids launch gives sessions, and takes from a window that must know its new session's beforehand.
+LAUNCH_ID_RE = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{6}")
+
+
+def launch(key, tab=None, sid=None):
+    if sid is not None and (not LAUNCH_ID_RE.fullmatch(sid) or os.path.lexists(_session_path(sid))):
+        print(f"not a new session id: {sid!r}", file=sys.stderr)
+        return 2
     conn = find_connection(key, load_connections())
     if conn is None:
         print(f"no connection named or with id {key!r}", file=sys.stderr)
@@ -6723,7 +6731,7 @@ def launch(key, tab=None):
     if not conn.get("host", "").strip():
         print("connection has no host", file=sys.stderr)
         return 2
-    sid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+    sid = sid or time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
     os.makedirs(SESSIONS_DIR, mode=0o700, exist_ok=True)
     # Double fork: the supervisor belongs to no terminal and outlives the UI.
     child = os.fork()
@@ -6770,6 +6778,34 @@ def stop(sid):
     return 1
 
 
+# How long stop --wait waits for the record of a launch (none comes when it was refused), and then
+# for its client to start (the keyring and the Kerberos lookup come first).
+STOP_WAIT_RECORD = 15
+STOP_WAIT_CLIENT = 60
+
+
+def stop_launched(sid):
+    """stop for a session launched a moment ago: its window closed before it was listed, or before
+    its client ran, when there is nothing to stop yet."""
+    if not SESSION_ID_RE.fullmatch(sid):
+        return 1
+    begun = time.monotonic()
+    while True:
+        try:
+            s = read_json_file(_session_path(sid), follow=False, limit=SESSION_MAX_BYTES)
+        except (OSError, ValueError):
+            s = None
+        if isinstance(s, dict):
+            if s.get("state") not in ("connecting", "connected") \
+                    or not _alive(s.get("supervisor"), s.get("supervisorStart")):
+                return 1  # over already
+            if s.get("pid"):
+                return stop(sid)
+        if time.monotonic() - begun >= (STOP_WAIT_CLIENT if s else STOP_WAIT_RECORD):
+            return 1
+        time.sleep(0.1)
+
+
 def forget(sid):
     if not isinstance(sid, str) or not SESSION_ID_RE.fullmatch(sid):
         return 1  # joined onto SESSIONS_DIR below: never a path
@@ -6790,13 +6826,14 @@ def main(argv):
     cmd, rest = argv[1], argv[2:]
     if cmd in ("launch", "connect") and rest:
         tab = parse_tab(rest[rest.index("--tab") + 1]) if "--tab" in rest[1:-1] else None
-        return launch(rest[0], tab)
+        sid = rest[rest.index("--session") + 1] if "--session" in rest[1:-1] else None
+        return launch(rest[0], tab, sid)
     if cmd == "list":
         ensure_changes()
         print(json.dumps(list_sessions()))
         return 0
     if cmd == "stop" and rest:
-        return stop(rest[0])
+        return stop_launched(rest[0]) if "--wait" in rest[1:] else stop(rest[0])
     if cmd == "forget" and rest:
         return forget(rest[0])
     if cmd == "args" and rest:

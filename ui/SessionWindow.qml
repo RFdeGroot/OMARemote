@@ -65,11 +65,11 @@ FocusScope {
     // The live session a reconnect replaces, stopped once the new one is shown.
     property string replacedSession: ""
     property real reconnectAt: 0
-    // The sessions there were at the last reconnect (their ids): its new one is none of these, and
-    // another session to the same connection is never taken for it.
-    property var knownIds: ({})
+    // The id the last reconnect gave its new session: another session to the same connection is
+    // never taken for it, and closing the window stops it before it is even listed.
+    property string launchedId: ""
     function newSessions() {
-        return Sessions.sessions.filter(function (s) { return !root.knownIds[s.id] })
+        return Sessions.sessions.filter(function (s) { return s.id === root.launchedId })
     }
     // Why the last reconnect failed, in the status bar for a while (the old session kept running).
     property string notice: ""
@@ -176,28 +176,23 @@ FocusScope {
             noticeTimer.restart()
             return
         }
-        var known = {}
-        for (var i = 0; i < Sessions.sessions.length; i++)
-            known[Sessions.sessions[i].id] = true
-        knownIds = known
+        launchedId = Sessions.newId()
         replacedSession = live ? sessionId : ""
         reconnectAt = Date.now()
         pendingConnection = session.connection
         var dpr = Sessions.monitorScale / 100
-        Sessions.launchInTab(session.connection, Math.round(view.width * dpr), Math.round(view.height * dpr), Math.round(dpr * 100))
+        Sessions.launchInTab(session.connection, Math.round(view.width * dpr), Math.round(view.height * dpr), Math.round(dpr * 100),
+                             launchedId)
     }
 
     // Called as the window closes: a live session ends with it, unless it moved to a tab.
     function closing() {
         if (replacedSession !== "" && replacedSession !== sessionId)
             Sessions.stop(replacedSession) // a reconnect under way: the old one ran behind the new one
-        if (replacedSession !== "" && sessionId === replacedSession) {
-            var s = Format.reconnectCandidate(newSessions(), pendingConnection, replacedSession, reconnectAt)
-            if (s)
-                Sessions.stop(s.id)
-        }
+        if (pendingConnection !== "" && sessionId !== launchedId)
+            Sessions.stopLaunched(launchedId) // its new one, not shown here yet
         if (!movingToTab && live)
-            Sessions.stop(sessionId)
+            Sessions.stopLaunched(sessionId)
     }
 
     Connections {

@@ -85,9 +85,17 @@ Singleton {
             lister.running = true
     }
 
-    // Starts a session drawn in a tab; width and height are the tab's size in device pixels.
-    function launchInTab(id, width, height, scale) {
-        Quickshell.execDetached([bin, "launch", id, "--tab", width + "x" + height + "@" + scale])
+    // Starts a session drawn in a tab; width and height are the tab's size in device pixels. sid
+    // (newId): the id it gets, for a caller that must know it before the session is listed.
+    function launchInTab(id, width, height, scale, sid) {
+        Quickshell.execDetached([bin, "launch", id, "--tab", width + "x" + height + "@" + scale]
+                                .concat(sid ? ["--session", sid] : []))
+    }
+
+    // A session id as the backend makes them (LAUNCH_ID_RE there).
+    function newId() {
+        return Qt.formatDateTime(new Date(), "yyyyMMdd-HHmmss-")
+            + Math.floor(Math.random() * 0x1000000).toString(16).padStart(6, "0")
     }
 
     // Raise the session's window; Hyprland switches to its workspace.
@@ -99,6 +107,11 @@ Singleton {
 
     function stop(sid) {
         Quickshell.execDetached([bin, "stop", sid])
+    }
+
+    // One launched a moment ago, perhaps not listed or not running yet: stopped once it is.
+    function stopLaunched(sid) {
+        Quickshell.execDetached([bin, "stop", sid, "--wait"])
     }
 
     function forget(sid) {

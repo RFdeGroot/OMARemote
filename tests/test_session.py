@@ -11,6 +11,7 @@ import os
 import sys
 import time
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 
@@ -2193,6 +2194,43 @@ class Views(unittest.TestCase):
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+    def test_stop_wait_stops_a_session_that_is_not_there_yet(self):
+        # Launched a moment ago: no record, then one whose client does not run yet, then the client.
+        pid = self._orphan()
+        alive = {"supervisorStart": session.proc_start(os.getpid())}
+        steps = [threading.Timer(0.3, lambda: self.record(state="connecting", pid=0, **alive)),
+                 threading.Timer(0.8, lambda: self.record(state="connecting", pid=pid,
+                                                          pidStart=session.proc_start(pid), **alive))]
+        try:
+            for t in steps:
+                t.start()
+            self.assertEqual(session.stop_launched("s1"), 0)
+            self.assertFalse(session._alive(pid))
+        finally:
+            for t in steps:
+                t.join()
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+
+    def test_stop_wait_gives_up_on_a_launch_that_never_came_or_is_over(self):
+        with mock.patch.object(session, "STOP_WAIT_RECORD", 0.2):
+            self.assertEqual(session.stop_launched("s1"), 1)
+        self.record(state="failed", pid=0)
+        self.assertEqual(session.stop_launched("s1"), 1)
+        self.record(state="connecting", pid=0, supervisorStart="1")  # its supervisor is gone
+        self.assertEqual(session.stop_launched("s1"), 1)
+        self.assertEqual(session.stop_launched("../s1"), 1)
+
+    def test_launch_takes_only_a_new_session_id_of_its_own_form(self):
+        sid = "20261228-120000-0a1b2c"
+        self.record(id=sid)
+        with mock.patch.object(session, "find_connection", side_effect=AssertionError("went on")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            for bad in (sid, "", "../x", "s-new", "20261228-120000-0A1B2C", sid + "\n"):
+                self.assertEqual(session.launch("web", None, bad), 2)
 
     def test_a_fifo_at_the_stop_marker_never_holds_up_a_stop(self):
         pid = self._orphan()

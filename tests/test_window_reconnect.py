@@ -147,6 +147,10 @@ class Window:
     def of(self, verb):
         return [c for c in self.calls if c.split()[0] == verb]
 
+    def launched(self):
+        """The id the window gave the session it launched last."""
+        return self.of("launch")[-1].split("--session ")[1]
+
 
 def viewed(w):
     """The sessions the window claimed, in order (the first one more than once as it starts)."""
@@ -166,12 +170,12 @@ class InItsOwnWindow(unittest.TestCase):
     def slow_launch(self, state):
         w = Window(self, ENDED, [WAIT, "reconnect", WAIT, "state:launched", WAIT, "state:waiting", WAIT,
                                  "state:after"],
-                   {"launched": lambda w: w.changed(), "waiting": lambda w: w.add("s-new", state=state)})
+                   {"launched": lambda w: w.changed(), "waiting": lambda w: w.add(w.launched(), state=state)})
         self.assertEqual(len(w.of("launch")), 1)
         waiting = w.states["waiting"]
         self.assertEqual((waiting["sid"], waiting["pending"]), ("s-one", "c-ssh"))
-        self.assertEqual((w.states["after"]["sid"], w.states["after"]["pending"]), ("s-new", ""))
-        self.assertEqual(viewed(w), ["s-one", "s-new"])
+        self.assertEqual((w.states["after"]["sid"], w.states["after"]["pending"]), (w.launched(), ""))
+        self.assertEqual(viewed(w), ["s-one", w.launched()])
 
     def test_a_slow_launch_is_waited_for(self):
         self.slow_launch("connected")
@@ -193,7 +197,18 @@ class InItsOwnWindow(unittest.TestCase):
                    {"launched": lambda w: w.changed()})
         self.assertEqual((w.states["after"]["sid"], w.states["after"]["pending"]), ("s-one", "c-ssh"))
         self.assertEqual(viewed(w), ["s-one"])
-        self.assertEqual(w.of("stop"), ["stop s-one"])  # closing: the window's own only
+        # Closing: the window's own and the one it launched, never the other.
+        self.assertEqual(sorted(w.of("stop")), sorted(["stop s-one --wait", f"stop {w.launched()} --wait"]))
+
+    def test_closed_right_after_reconnect_the_new_session_stops(self):
+        w = Window(self, ENDED, [WAIT, "reconnect", "closing", "wait:500"], {})
+        self.assertRegex(w.launched(), r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
+        self.assertEqual(w.of("stop"), [f"stop {w.launched()} --wait"])
+
+    def test_closed_after_the_reconnect_only_its_session_stops(self):
+        w = Window(self, ENDED, [WAIT, "reconnect", WAIT, "state:launched", WAIT, "closing", "wait:500"],
+                   {"launched": lambda w: w.add(w.launched())})
+        self.assertEqual(w.of("stop"), [f"stop {w.launched()} --wait"])
 
     def deleted(self, state):
         w = Window(self, [("s-one", "c-gone", state, 90)], [WAIT, "reconnect", WAIT, "state:a"], {})
