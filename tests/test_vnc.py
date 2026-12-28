@@ -19,10 +19,12 @@ HELPER = os.path.join(HERE, "..", "native", "build", "omaremote-vnc")
 # up after readTimeout seconds, and an idle session is still not cut.
 
 
-def fake_server(listener, stall, size=(64, 48), pixels=False, got=None, cuts=(), burst=0):
+def fake_server(listener, stall, size=(64, 48), pixels=False, got=None, cuts=(), burst=0, resizes=()):
     """RFB 3.8 without a password; then a partial, empty, or synthetic pixel update. Whatever the
     client sends after that lands in got; cuts are ServerCutTexts as (seconds after the update, text);
-    burst: that many more small updates over the first second, as a busy screen sends."""
+    burst: that many more small updates over the first second, as a busy screen sends; resizes: the
+    desktop's next sizes (w, h, a byte its pixels are filled with), one every 0.3 s, each NewFBSize sent
+    behind pixels in the old desktop's far corner."""
     conn, _ = listener.accept()
     with conn:
         conn.sendall(b"RFB 003.008\n")
@@ -53,6 +55,14 @@ def fake_server(listener, stall, size=(64, 48), pixels=False, got=None, cuts=(),
             conn.sendall(struct.pack(">BxH", 0, 1) + b"\x00\x00\x00\x00")  # 4 of the 12 header bytes
         else:
             conn.sendall(struct.pack(">BxH", 0, 0))
+        old = size
+        for w, h, fill in resizes:
+            time.sleep(0.3)
+            conn.sendall(struct.pack(">BxH", 0, 3)
+                         + struct.pack(">HHHHi", old[0] - 2, old[1] - 2, 2, 2, 0) + b"\x01" * (4 * bpp // 8)
+                         + struct.pack(">HHHHi", 0, 0, w, h, -223)
+                         + struct.pack(">HHHHi", 0, 0, w, h, 0) + bytes([fill]) * (w * h * bpp // 8))
+            old = (w, h)
         conn.settimeout(0.05)
         start = time.monotonic()
         cuts = list(cuts)
@@ -80,14 +90,15 @@ def fake_server(listener, stall, size=(64, 48), pixels=False, got=None, cuts=(),
 
 @unittest.skipUnless(os.path.exists(HELPER), "needs the native build (ninja -C native/build)")
 class VncSession(unittest.TestCase):
-    def start(self, stall, size=(64, 48), pixels=False, got=None, cuts=(), burst=0, config=""):
+    def start(self, stall, size=(64, 48), pixels=False, got=None, cuts=(), burst=0, config="", resizes=()):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d)
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
         self.addCleanup(listener.close)
-        threading.Thread(target=fake_server, args=(listener, stall, size, pixels, got, cuts, burst), daemon=True).start()
+        threading.Thread(target=fake_server, args=(listener, stall, size, pixels, got, cuts, burst, resizes),
+                         daemon=True).start()
         port = listener.getsockname()[1]
         p = subprocess.Popen([HELPER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              env=dict(os.environ, OMAREMOTE_SOCKET=os.path.join(d, "s")), text=True)
@@ -157,6 +168,51 @@ class VncSession(unittest.TestCase):
             self.first_frame(p)
             p.terminate()
             p.wait(5)
+
+    def test_a_region_follows_a_desktop_that_changes_size(self):
+        # The remote's screens change while connected: too small for the region (all of it shown), large
+        # enough again, then the region cut at the edge.
+        sizes = [(32, 24, 0x33), (80, 60, 0x44), (44, 33, 0x55)]
+        for quality in ("auto", "low"):
+            p = self.start(stall=False, pixels=True, resizes=sizes, config=f"quality={quality}\nregion=8x6+40+30\n")
+            frames = self.frames(p, 4)
+            self.assertEqual([f[:2] for f in frames], [(8, 6), (32, 24), (8, 6), (4, 3)], quality)
+            for (w, h, pixels), (_, _, fill) in zip(frames[1:], sizes):
+                self.assertEqual(len(pixels), w * h * 4)
+                self.assertEqual(len(set(pixels[i:i + 4] for i in range(0, len(pixels), 4))), 1, (quality, w, h))
+                if quality == "auto":
+                    self.assertEqual(pixels[:4], bytes([fill] * 3 + [255]))
+            p.terminate()
+            self.assertEqual(p.wait(5), 11)
+
+    def frames(self, p, count):
+        """The first count frames the session hands its view, as (w, h, pixels), each read once drawn."""
+        ui = socket.socket(socket.AF_UNIX)
+        self.addCleanup(ui.close)
+        ui.settimeout(5)
+        deadline = time.monotonic() + 5
+        while ui.connect_ex(self.socket_path) != 0:
+            self.assertLess(time.monotonic(), deadline, "VNC session did not open its UI socket")
+            time.sleep(0.01)
+        buf, fds, out, size = b"", [], [], None
+        while len(out) < count:
+            data, new, _, _ = socket.recv_fds(ui, 4096, 4)
+            self.assertTrue(data, "session closed before sending every frame")
+            fds += new
+            buf += data
+            *lines, buf = buf.split(b"\n")
+            for line in lines:
+                w = line.split()
+                if w[:1] == [b"frame"]:
+                    size = (int(w[1]), int(w[2]))
+                elif w[:1] == [b"damage"] and size and fds:
+                    fd = fds.pop(0)
+                    out.append((*size, os.pread(fd, size[0] * size[1] * 4, 0)))
+                    os.close(fd)
+                    size = None
+        for fd in fds:
+            os.close(fd)
+        return out
 
     def test_the_pointer_lands_on_the_region_and_stays_there(self):
         got, _ = self.clip_session([(0.2, b"mouse 1 1"), (0.3, b"mouse 50 -5")], config="region=8x6+2+3\n")
