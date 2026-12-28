@@ -9,6 +9,7 @@ Item {
     height: 400
     property var typed: []
     property var picked: []
+    property var letGo: []
 
     FocusScope {
         anchors.fill: parent
@@ -17,10 +18,12 @@ Item {
             anchors.fill: parent
             focus: true
             Keys.onPressed: function (event) { root.typed = root.typed.concat([event.key]) }
+            Keys.onReleased: function (event) { root.letGo = root.letGo.concat([event.key]) }
         }
     }
     // As in Body.qml: a key the menu let through would reach its parent.
     Keys.onPressed: function (event) { root.typed = root.typed.concat([event.key]) }
+    Keys.onReleased: function (event) { root.letGo = root.letGo.concat([event.key]) }
 
     ActionMenu {
         id: menu
@@ -37,6 +40,7 @@ Item {
             under.forceActiveFocus()
             root.typed = []
             root.picked = []
+            root.letGo = []
             menu.open(590, 390, [{ action: "copy", label: "Copy", cap: "c", enabled: false },
                                  { action: "paste", label: "Paste", cap: "v" }, { separator: true },
                                  { action: "split", label: "Split right", cap: "o" }], "s-one")
@@ -56,6 +60,44 @@ Item {
             verify(!menu.opened)
             verify(under.activeFocus)
             compare(root.typed, [])
+        }
+
+        // Picking gives the keyboard back to the terminal: only once Enter is let go, so a held
+        // key cannot send its repeats there.
+        function test_enter_picks_when_let_go() {
+            keyPress(Qt.Key_Return)
+            compare(root.picked, [])
+            verify(menu.opened)
+            keyRelease(Qt.Key_Return)
+            compare(root.picked, ["paste s-one"])
+            verify(under.activeFocus)
+            compare(root.typed, [])
+            compare(root.letGo, [])
+            init()
+            keyPress(Qt.Key_Enter)
+            keyRelease(Qt.Key_Enter)
+            compare(root.picked, ["paste s-one"])
+        }
+
+        function test_an_enter_this_menu_did_not_see_pressed_does_nothing() {
+            // Held when the menu opened.
+            keyRelease(Qt.Key_Return)
+            verify(menu.opened)
+            // Pressed in the menu before this one.
+            keyPress(Qt.Key_Return)
+            menu.close()
+            init()
+            keyRelease(Qt.Key_Return)
+            verify(menu.opened)
+            // Another key in between.
+            keyPress(Qt.Key_Return)
+            keyClick(Qt.Key_J)
+            keyRelease(Qt.Key_Return)
+            verify(menu.opened)
+            compare(root.picked, [])
+            compare(root.typed, [])
+            compare(root.letGo, [])
+            keyClick(Qt.Key_Escape)
         }
 
         function test_escape_and_a_click_outside_close_it() {

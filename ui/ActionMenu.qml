@@ -2,7 +2,7 @@ import QtQuick
 import qs.Commons
 
 // A small popup menu in the app's card style: the terminal's right click and the + after the tabs.
-// At the pointer, kept inside the window; j/k or the arrows move, enter picks, esc or a click
+// At the pointer, kept inside the window; j/k or the arrows move, enter picks (when let go), esc or a click
 // outside closes; a click picks too. While it is open it has the keyboard, so nothing typed reaches
 // the session.
 FocusScope {
@@ -17,6 +17,10 @@ FocusScope {
     property real atY: 0
     signal chosen(string action, string target)
     signal closed()
+    // Enter was pressed in this menu: letting go picks. Not on the press: the keyboard goes back to
+    // the terminal with the pick, and a key still held would send its repeats after a paste.
+    property bool armed: false
+    onOpenedChanged: armed = false
 
     function usable(i) {
         return i >= 0 && i < items.length && !items[i].separator && items[i].enabled !== false
@@ -28,6 +32,7 @@ FocusScope {
         atY = y
         cursor = -1
         step(1)
+        armed = false
         opened = true
         forceActiveFocus()
     }
@@ -63,18 +68,31 @@ FocusScope {
     // Something else took the keyboard (a question from a session): the menu goes, without taking it back.
     onActiveFocusChanged: if (!activeFocus && opened) opened = false
 
+    function isEnter(key) {
+        return key === Qt.Key_Return || key === Qt.Key_Enter
+    }
     Keys.onPressed: function (event) {
+        event.accepted = true
+        if (isEnter(event.key)) {
+            if (!event.isAutoRepeat)
+                armed = true
+            return
+        }
+        armed = false
         if (event.key === Qt.Key_Escape)
             root.close()
         else if (event.key === Qt.Key_J || event.key === Qt.Key_Down || event.key === Qt.Key_Tab)
             step(1)
         else if (event.key === Qt.Key_K || event.key === Qt.Key_Up || event.key === Qt.Key_Backtab)
             step(-1)
-        else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
-            pick(cursor)
-        event.accepted = true
     }
-    Keys.onReleased: function (event) { event.accepted = true }
+    Keys.onReleased: function (event) {
+        event.accepted = true
+        if (armed && isEnter(event.key) && !event.isAutoRepeat) {
+            armed = false
+            pick(cursor)
+        }
+    }
 
     MouseArea {
         anchors.fill: parent

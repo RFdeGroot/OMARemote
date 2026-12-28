@@ -22,6 +22,7 @@ case $1 in
   launch) echo "$*" >> "$OMAREMOTE_TEST_CALLS"; exec /usr/bin/python3 -I "$OMAREMOTE_TEST_RECORD" "$2" ;;
   stop) echo "$*" >> "$OMAREMOTE_TEST_CALLS"; exit 0 ;;
   read|list|paths|omarchy-icons|icon-mark) exec "$OMAREMOTE_TEST_REAL" "$@" ;;
+  mounts) echo "${OMAREMOTE_TEST_MOUNTS:-[]}" ;;
 esac
 exit 0
 """
@@ -29,6 +30,8 @@ exit 0
 # A launched session's record, connected at once, and the word that the list changed.
 RECORD = """import fcntl, json, os, sys, time
 run = os.environ["OMAREMOTE_RUNTIME_DIR"]
+if os.path.exists(os.path.join(run, "refuse")):
+    sys.exit(1)
 with open(os.path.join(run, "lock"), "w") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     path = os.path.join(run, "count")
@@ -50,7 +53,7 @@ with open(os.path.join(run, "lock"), "w") as lock:
 class Window:
     """One run of the window. `when` maps a state's name to what happens outside at that point."""
 
-    def __init__(self, test, sessions, actions, when=None, ui=None, snapshot=None):
+    def __init__(self, test, sessions, actions, when=None, ui=None, snapshot=None, mounts=()):
         self.states, self.calls, self.log = {}, [], ""
         with tempfile.TemporaryDirectory() as d:
             cfg = os.path.join(d, "config", "omaremote")
@@ -84,6 +87,7 @@ class Window:
                        OMAREMOTE_NO_UPDATE_CHECK="1", OMAREMOTE_NOTIFY="0", OMAREMOTE_VERSION="dev",
                        OMAREMOTE_INSTALL="package", OMAREMOTE_BIN=backend, OMAREMOTE_TEST_CALLS=calls,
                        OMAREMOTE_TEST_RECORD=record, KEEPER=str(keeper.pid), KEEPER_START=start,
+                       OMAREMOTE_TEST_MOUNTS=json.dumps(list(mounts)),
                        OMAREMOTE_TEST_REAL=os.path.join(REPO, "bin", "omaremote-session"),
                        QML_IMPORT_PATH=PLUGIN, OMAREMOTE_SNAPSHOT=snapshot or os.path.join(d, "s.png"),
                        OMAREMOTE_ACTIONS=" ".join(actions), OMAREMOTE_SNAP_DELAY="300")
@@ -241,6 +245,29 @@ class InTheWindow(unittest.TestCase):
         after = w.states["after"]
         self.assertEqual((after["tabs"], after["splits"], after["current"]), (["s-one"], [], "s-one"))
 
+    def test_mounted_files_hold_only_the_last_pane_back(self):
+        def end(sid):
+            return lambda w: w.change(sid, state="ended", connectedAt=int(time.time()) - 60, ended=int(time.time()))
+        w = Window(self, SSH, ["tab:s-one", "split:right", WAIT, "state:two", "wait:1500", "state:one", "wait:1500",
+                               "state:last"],
+                   when={"two": end("s-new-1"), "one": end("s-one")}, mounts=["c-ssh"])
+        # Another session still runs: nothing to ask yet, so the pane closes.
+        self.assertEqual((w.states["one"]["tabs"], w.states["one"]["splits"]), (["s-one"], []))
+        # The last one stays, with the question about the files.
+        self.assertEqual(w.states["last"]["tabs"], ["s-one"])
+
+    def test_a_live_reconnect_does_not_take_a_session_opened_just_before(self):
+        def refuse(w):
+            # Started late enough to pass for the reconnect's own by its time; the launch itself fails.
+            w.change("s-new-1", started=int(time.time()) + 30)
+            open(os.path.join(w.run_dir, "refuse"), "w").close()
+        w = Window(self, SSH, ["tab:s-one", "addmenu", "choose:another", WAIT, "tab:s-one", "state:two", WAIT,
+                               "reconnect", "wait:2000", "state:after"], when={"two": refuse})
+        self.assertEqual(w.states["two"]["tabs"], ["s-one", "s-new-1"])
+        self.assertEqual(w.states["after"]["tabs"], ["s-one", "s-new-1"])
+        self.assertEqual([c for c in w.calls if c.startswith("stop")], [])
+        self.assertEqual(len([c for c in w.calls if c.startswith("launch")]), 2)
+
     def test_a_failed_pane_stays_and_reconnects_in_its_place(self):
         def fail(w):
             w.change("s-new-1", state="failed", error="connection lost", ended=int(time.time()))
@@ -282,6 +309,12 @@ class InTheWindow(unittest.TestCase):
         self.assertEqual(len(w.states["tab"]["groups"]), 2)
         # The keyboard is back in the pane once a menu is gone.
         self.assertTrue(views(w.states["tab"])[w.states["tab"]["current"]]["focus"])
+
+    def test_the_menus_paste(self):
+        # The harness refuses a TypeError in the log: a view whose paste() is not a function.
+        w = Window(self, SSH, ["tab:s-one", WAIT, "menu", "state:open", "choose:paste", "wait:500", "state:end"])
+        self.assertIn("Paste", w.states["open"]["items"])
+        self.assertFalse(w.states["end"]["menu"])
 
     def test_the_menus_close_takes_the_pane_then_the_tab(self):
         w = Window(self, SSH, ["tab:s-one", "split:right", WAIT, "menu", "state:split", "choose:close", "state:one",

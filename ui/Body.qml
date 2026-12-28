@@ -596,7 +596,10 @@ FocusScope {
         if (!c || replacing[c.id])
             return
         var next = Object.assign({}, replacing)
-        next[c.id] = { old: s.id, at: Date.now(), shown: "", cancelled: false }
+        var known = {} // another session to it opened just before is not the new one
+        for (var i = 0; i < Sessions.sessions.length; i++)
+            known[Sessions.sessions[i].id] = true
+        next[c.id] = { old: s.id, at: Date.now(), known: known, shown: "", cancelled: false }
         replacing = next
         say("Reconnecting to " + (c.name || c.host) + "…")
         var dpr = Sessions.monitorScale / 100
@@ -616,14 +619,15 @@ FocusScope {
             showTab(to)
     }
 
-    // The reconnects under way, each {old, at (ms), shown (the new session once it has the tab),
+    // The reconnects under way, each {old, at (ms), known (the sessions there were), shown (the new session once it has the tab),
     // cancelled (its tab was closed meanwhile)}.
     function stepReplacing() {
         var next = Object.assign({}, replacing)
         var now = Date.now()
         for (var id in replacing) {
             var r = Object.assign({}, replacing[id])
-            var s = Format.reconnectCandidate(Sessions.sessions, id, r.old, r.at)
+            var fresh = Sessions.sessions.filter(function (x) { return !r.known[x.id] })
+            var s = Format.reconnectCandidate(fresh, id, r.old, r.at)
             var step = Format.reconnectStep(s, r.at, now)
             // Its tab left some other way: the session out of sight stops (the new one before it is
             // shown, the old one running behind a shown new one).
@@ -1723,7 +1727,7 @@ FocusScope {
                             item.pane = Qt.binding(function () { return tabLoader.split !== null })
                             item.shown = Qt.binding(function () { return tabLoader.onScreen && root.currentTab !== "home" })
                             item.current = Qt.binding(function () { return root.currentTab === tabLoader.modelData })
-                            item.menuRequested.connect(function (x, y, selection) { root.openPaneMenu(x, y, selection) })
+                            item.menuRequested.connect(function (x, y, selection) { root.openPaneMenu(tabLoader.modelData, x, y, selection) })
                             item.reconnectRequested.connect(function () { root.reconnect(tabLoader.session) })
                             item.closeRequested.connect(function () { root.closeTab(tabLoader.modelData) })
                             item.navigate.connect(function (where) {
@@ -2199,9 +2203,12 @@ FocusScope {
         }
     }
 
-    // The right-click menu of a terminal, at the pointer (window coordinates).
-    function openPaneMenu(x, y, hasSelection) {
-        var s = tabSession(currentTab)
+    // The right-click menu of a terminal, at the pointer (window coordinates). The answer to a
+    // click comes later: nothing when the keyboard has gone to another pane since.
+    function openPaneMenu(sessionId, x, y, hasSelection) {
+        if (sessionId !== currentTab)
+            return
+        var s = tabSession(sessionId)
         if (!s || s.protocol !== "ssh")
             return
         var at = actionMenu.mapFromItem(null, x, y)
@@ -2485,7 +2492,7 @@ FocusScope {
             var shownView = tabViews.itemAt(openTabs.indexOf(currentTab))
             if (shownView && shownView.item) {
                 var mid = shownView.item.mapToItem(null, shownView.item.width / 2, shownView.item.height / 2)
-                openPaneMenu(mid.x, mid.y, parts[1] === "selection")
+                openPaneMenu(currentTab, mid.x, mid.y, parts[1] === "selection")
             }
         }
         // A view given the keyboard, as a click in its pane does.

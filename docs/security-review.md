@@ -102,6 +102,9 @@ an audit after two sync findings in a row found six more), and add the class her
   ValueError` caught; caught, 2000 levels in a connection's unknown key still merged and broke the
   window's JSON.parse (at most 1024) on every round. Every JSON file is now refused deeper than 64
   levels, checked without recursion. (0.9.14, marketplace #12587)
+- **A session is known by its id, never by its connection.** Since 0.14.0 an SSH connection can have several
+  sessions; a window that reconnected took the first other one of the same connection, and ended it on
+  closing. Whoever launches remembers the ids there were and takes only a new one. (0.14.1)
 - **When a finding comes in, sweep its class through the whole tree, not only the line named.**
   #12587 named sync; the sweep found the same unbounded reads in the import scan (an entry it
   refuses still carried its 400 KB fields to the window; now only a short name, and 64 MiB, 500

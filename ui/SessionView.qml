@@ -97,10 +97,12 @@ Item {
             focusLater.restart()
         if (!live && isSsh)
             Qt.callLater(root.filesAfterSession)
-        // Settings › Sessions: a clean end goes straight back, unless its files question waits. In a
-        // split the pane always closes, as in Ghostty; a failed or dropped one stays with its panel.
+        // Settings › Sessions: a clean end goes straight back, unless its files question will be asked
+        // (filesStillMounted: the connection's last session). In a split the pane always closes, as in
+        // Ghostty; a failed or dropped one stays with its panel.
         if (!live && Format.closeOnEnd(session, pane ? "close" : Store.ui.sessionEnd)
-                && !(isSsh && Sessions.isMounted(session.connection) && (Store.ui.sftpOnEnd || "ask") === "ask"))
+                && !(isSsh && Sessions.isMounted(session.connection) && Sessions.activeFor(session.connection).length === 0
+                     && (Store.ui.sftpOnEnd || "ask") === "ask"))
             Qt.callLater(root.closeRequested)
     }
 
@@ -215,7 +217,7 @@ Item {
             root.menuRequested(at.x, at.y, hasSelection)
         }
         onPasteProgress: function (job, got, total, what) {
-            root.paste = { job: job, got: got, total: total, what: what }
+            root.pasteJob = { job: job, got: got, total: total, what: what }
         }
         onStatsChanged: function (text) {
             if (root.session)
@@ -225,8 +227,8 @@ Item {
             root.reconnect = phase === "off" ? null : { phase: phase, attempt: attempt, seconds: seconds, at: Date.now() }
         }
         onPasteDone: function (job) {
-            if (root.paste && root.paste.job === job)
-                root.paste = null
+            if (root.pasteJob && root.pasteJob.job === job)
+                root.pasteJob = null
         }
     }
 
@@ -547,12 +549,12 @@ Item {
     }
 
     // A paste from the remote that takes more than a second (Gliff): how far, and a way out.
-    property var paste: null
+    property var pasteJob: null
     Rectangle {
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
         anchors.bottomMargin: Theme.panelPad
-        visible: root.shown && !!root.paste
+        visible: root.shown && !!root.pasteJob
         width: pasteRow.implicitWidth + 2 * Theme.padX
         height: pasteRow.implicitHeight + Theme.gap * 2
         radius: Theme.radius
@@ -565,14 +567,14 @@ Item {
             spacing: Theme.gap * 2
             Text {
                 textFormat: Text.PlainText
-                text: !root.paste ? ""
-                    : "Pasting " + root.paste.what + " · " + Format.bytes(root.paste.got)
-                      + (root.paste.total > 0 ? " of " + Format.bytes(root.paste.total) : "")
+                text: !root.pasteJob ? ""
+                    : "Pasting " + root.pasteJob.what + " · " + Format.bytes(root.pasteJob.got)
+                      + (root.pasteJob.total > 0 ? " of " + Format.bytes(root.pasteJob.total) : "")
                 color: Theme.foreground
                 font.family: Theme.font
                 font.pixelSize: Theme.small
             }
-            ActionButton { text: "Cancel"; icon: ""; danger: true; onClicked: if (root.paste) view.cancelPaste(root.paste.job) }
+            ActionButton { text: "Cancel"; icon: ""; danger: true; onClicked: if (root.pasteJob) view.cancelPaste(root.pasteJob.job) }
         }
     }
 

@@ -108,7 +108,7 @@ Build: `ninja -C native/build`.
 ## Tests, tools, docs
 
 - `python3 -m unittest discover tests`: test_session.py (the supervisor, by section), test_update.py
-  (the updater), test_qml_palette.py (Commons.Color, PlainText), test_paste.py (Input.qml and
+  (the updater), test_qml_palette.py (source checks: Commons.Color, PlainText, no function hidden by a property or signal), test_paste.py (Input.qml and
   PasteGuard, offscreen through tests/qml/paste.qml; needs the native build), test_limits.py (field
   limits: UI and backend equal, every Input names one, import and sync refuse longer),
   test_store.py (ui/Store.qml against a file on disk, headless in `qs`: a file that does not read, and `StoreEdits`: edits
@@ -124,7 +124,7 @@ Build: `ninja -C native/build`.
   nothing when not shared, size and time limits; cursors: size limit, at most 64 kept), test_vnc.py (omaremote-vnc
   against a fake RFB server: a server stalling mid-message ends the session, an idle one is kept), test_ssh.py
   (omaremote-ssh with a stand-in ssh: a dropped connection tried again, what is never retried; the
-  see-through background in the shared frame and through RdpView, tests/qml/terminal.qml), test_scrollbar.py (an SSH tab's scrollbar: omaremote-ssh's `scrollbar` lines, RdpView through tests/qml/scrollbar.qml), test_search.py (an SSH tab's find bar: RdpView's `search` lines and counts through tests/qml/search.qml; the search itself is test_ssh.py's Searching), test_scrollhint.py (ui/ScrollHint.qml through tests/qml/scrollhint.qml: hidden at rest, shown while scrolling), test_another.py (a second SSH session: Body.qml offscreen over session records of its own), test_splits.py (js/Splits.js through tests/qml/splits.qml), test_split_window.py (splits in Body.qml offscreen, a backend whose launch writes the record), test_split_keys.py (real key events into SessionView.qml and ActionMenu.qml, singletons stood in for), test_pane_menu.py (RdpView answers `menu` only after its own right click), test_glass.py (Omarchy's
+  see-through background in the shared frame and through RdpView, tests/qml/terminal.qml), test_scrollbar.py (an SSH tab's scrollbar: omaremote-ssh's `scrollbar` lines, RdpView through tests/qml/scrollbar.qml), test_search.py (an SSH tab's find bar: RdpView's `search` lines and counts through tests/qml/search.qml; the search itself is test_ssh.py's Searching), test_scrollhint.py (ui/ScrollHint.qml through tests/qml/scrollhint.qml: hidden at rest, shown while scrolling), test_another.py (a second SSH session: Body.qml offscreen over session records of its own), test_splits.py (js/Splits.js through tests/qml/splits.qml), test_split_window.py (splits in Body.qml offscreen, a backend whose launch writes the record), test_split_keys.py (real key events into SessionView.qml and ActionMenu.qml, singletons stood in for), test_window_reconnect.py (Reconnect in an own window: SessionWindow.qml offscreen from a copy of ui/ whose shell calls it), test_pane_menu.py (RdpView answers `menu` only after its own right click), test_glass.py (Omarchy's
   Glassy/Transparent: the contrast maths on every installed theme, the real window over magenta and green: one
   plane per region, SSH tabs at the terminal's alpha).
 - `debugAction` in Body.qml drives the UI offscreen for screenshots (OMAREMOTE_SNAPSHOT and

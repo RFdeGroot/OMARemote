@@ -3,8 +3,10 @@ ctrl+shift+enter) as real key events into ui/SessionView.qml, and the popup menu
 clicks (ui/ActionMenu.qml); the singletons stood in for."""
 import os
 import shutil
+import socket
 import subprocess
 import tempfile
+import threading
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -86,7 +88,9 @@ STUBS = {
                      "needs qmltestrunner and the native build")
 class Keys(unittest.TestCase):
     def test_real_key_events(self):
-        self.run_qml("tst_splitkeys.qml")
+        said = self.run_qml("tst_splitkeys.qml")
+        for line in ("paste", "copy"):
+            self.assertIn(line, said)
 
     def test_the_menu_keeps_the_keys_and_gives_them_back(self):
         self.run_qml("tst_actionmenu.qml")
@@ -101,13 +105,38 @@ class Keys(unittest.TestCase):
             for name in COPIED:
                 shutil.copy(os.path.join(UI, name), d)
             shutil.copytree(os.path.join(UI, "js"), os.path.join(d, "js"))
-            shutil.copy(os.path.join(HERE, "qml", test), d)
+            # A session that only listens: `said` is what the view told it.
+            said, path = [], os.path.join(d, "s")
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(server.close)
+            server.bind(path)
+            server.listen(1)
+            server.settimeout(30)
+
+            def session():
+                try:
+                    conn, _ = server.accept()
+                    with conn:
+                        conn.settimeout(30)
+                        said.extend(conn.makefile().read().split("\n"))
+                except OSError:
+                    pass  # no view attached
+
+            thread = threading.Thread(target=session, daemon=True)
+            thread.start()
+            with open(os.path.join(HERE, "qml", test)) as f:
+                qml = f.read()
+            with open(os.path.join(d, test), "w") as f:
+                f.write(qml.replace("@SOCKET@", path))
             env = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "DISPLAY")}
             env.update(QT_QPA_PLATFORM="offscreen", QT_FORCE_STDERR_LOGGING="1", QML_IMPORT_PATH=PLUGIN)
             p = subprocess.run([TESTRUNNER, "-import", d, "-import", PLUGIN,
                                 "-input", os.path.join(d, test)],
                                env=env, capture_output=True, text=True, timeout=60)
+            if "@SOCKET@" in qml:
+                thread.join(5)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return said
 
 
 if __name__ == "__main__":

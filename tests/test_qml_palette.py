@@ -69,6 +69,47 @@ class Palette(unittest.TestCase):
         self.assertEqual(missing, [])
 
 
+# What a root object declares, and what is left out before counting braces.
+DECLARED = re.compile(r"^\s*(?:(function|signal)\s+(\w+)"
+                      r"|(?:(?:readonly|required|default)\s+)*(property)\s+[\w.<>]+\s+(\w+))")
+NOT_CODE = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', re.S)
+
+
+def root_names(text):
+    """[(kind, name)] of the functions, signals and properties of a QML file's root object."""
+    depth, names = 0, []
+    for line in NOT_CODE.sub(lambda m: "\n" * m.group().count("\n"), text).split("\n"):
+        found = DECLARED.match(line) if depth == 1 else None
+        if found:
+            names.append((found[1] or found[3], found[2] or found[4]))
+        depth += line.count("{") - line.count("}")
+    assert depth == 0, "braces do not add up"
+    return names
+
+
+def hidden_functions(text):
+    names = root_names(text)
+    taken = {name for kind, name in names if kind != "function"}
+    return sorted({name for kind, name in names if kind == "function" and name in taken})
+
+
+class Names(unittest.TestCase):
+    # A property (or signal) of the same name hides a function: calling it is a TypeError, and only
+    # when someone does (the terminal menu's Paste, SessionView's `paste`).
+    def test_no_function_is_hidden_by_a_property_or_signal(self):
+        offenders = []
+        for path in sources():
+            if path.endswith(".qml"):
+                with open(path, encoding="utf-8") as f:
+                    offenders += [f"{os.path.relpath(path, UI)}: {name}" for name in hidden_functions(f.read())]
+        self.assertEqual(offenders, [])
+
+    def test_the_check_sees_a_hidden_function(self):
+        text = 'Item {\n    function a() { return "}" }\n    property var a: null\n    signal b()\n' \
+               '    function b() {}\n    function c() {}\n    Item { property int c }\n}\n'
+        self.assertEqual(hidden_functions(text), ["a", "b"])
+
+
 class PlainText(unittest.TestCase):
     # Connection names, group names and error texts come from other systems through sync, and from
     # remote servers: a Text left to guess its format (AutoText) shows HTML in them, images fetched

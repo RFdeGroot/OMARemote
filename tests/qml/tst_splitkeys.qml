@@ -45,6 +45,17 @@ Item {
             keyClick(key, mods)
         }
 
+        // The right-click menu's Paste and Copy: the fake session (@SOCKET@) gets both.
+        function test_the_menus_paste_and_copy_reach_the_session() {
+            view.session = { id: "s", connection: "c", protocol: "ssh", state: "connected", host: "web.acme.lan",
+                             socket: "@SOCKET@" }
+            wait(500)
+            view.paste()
+            view.copy()
+            wait(500)
+            view.session = null
+        }
+
         function test_one_pane() {
             session("ssh", "connected", false)
             press(Qt.Key_O, cs); compare(root.did, ["split:row"]); compare(root.passed, [])

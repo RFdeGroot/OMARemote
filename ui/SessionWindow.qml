@@ -65,6 +65,12 @@ FocusScope {
     // The live session a reconnect replaces, stopped once the new one is shown.
     property string replacedSession: ""
     property real reconnectAt: 0
+    // The sessions there were at the last reconnect (their ids): its new one is none of these, and
+    // another session to the same connection is never taken for it.
+    property var knownIds: ({})
+    function newSessions() {
+        return Sessions.sessions.filter(function (s) { return !root.knownIds[s.id] })
+    }
     // Why the last reconnect failed, in the status bar for a while (the old session kept running).
     property string notice: ""
     Timer { id: noticeTimer; interval: 6000; onTriggered: root.notice = "" }
@@ -74,7 +80,7 @@ FocusScope {
     function stepReplacing() {
         if (pendingConnection === "" || replacedSession === "")
             return
-        var s = Format.reconnectCandidate(Sessions.sessions, pendingConnection, replacedSession, reconnectAt)
+        var s = Format.reconnectCandidate(newSessions(), pendingConnection, replacedSession, reconnectAt)
         var step = Format.reconnectStep(s, reconnectAt, Date.now())
         if (step === "wait")
             return
@@ -106,6 +112,17 @@ FocusScope {
         repeat: true
         running: root.replacedSession !== ""
         onTriggered: root.stepReplacing()
+    }
+    // Reconnecting an ended session: a launch refused before it had a record never shows up (the
+    // same limit as Format.reconnectStep, which a live session's reconnect goes by).
+    Timer {
+        interval: 60000
+        running: root.pendingConnection !== "" && root.replacedSession === ""
+        onTriggered: {
+            root.pendingConnection = ""
+            root.notice = "Reconnect failed"
+            noticeTimer.restart()
+        }
     }
 
     focus: true
@@ -154,6 +171,15 @@ FocusScope {
     function reconnect() {
         if (!session || pendingConnection !== "")
             return
+        if (!Store.get(session.connection)) {
+            notice = "This connection was deleted: it cannot be opened again"
+            noticeTimer.restart()
+            return
+        }
+        var known = {}
+        for (var i = 0; i < Sessions.sessions.length; i++)
+            known[Sessions.sessions[i].id] = true
+        knownIds = known
         replacedSession = live ? sessionId : ""
         reconnectAt = Date.now()
         pendingConnection = session.connection
@@ -166,7 +192,7 @@ FocusScope {
         if (replacedSession !== "" && replacedSession !== sessionId)
             Sessions.stop(replacedSession) // a reconnect under way: the old one ran behind the new one
         if (replacedSession !== "" && sessionId === replacedSession) {
-            var s = Format.reconnectCandidate(Sessions.sessions, pendingConnection, replacedSession, reconnectAt)
+            var s = Format.reconnectCandidate(newSessions(), pendingConnection, replacedSession, reconnectAt)
             if (s)
                 Sessions.stop(s.id)
         }
@@ -181,10 +207,11 @@ FocusScope {
                 return
             if (root.replacedSession !== "")
                 return root.stepReplacing()
-            var list = Sessions.sessions
+            // A new one even when it ended or failed already: its panel says why.
+            var list = root.newSessions()
             for (var i = 0; i < list.length; i++) {
                 var s = list[i]
-                if (s.connection === root.pendingConnection && s.id !== root.sessionId && Sessions.isActive(s)) {
+                if (s.connection === root.pendingConnection) {
                     root.pendingConnection = ""
                     root.sessionId = s.id
                     return
