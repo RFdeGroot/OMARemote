@@ -128,7 +128,42 @@ class VncSession(unittest.TestCase):
             p.terminate()
             p.wait(5)
 
-    def first_frame(self, p):
+    def region_frame(self, region, quality="auto"):
+        p = self.start(stall=False, pixels=True, config=f"quality={quality}\nregion={region}\n")
+        frame = self.first_frame(p, (8, 6))
+        p.terminate()
+        self.assertEqual(p.wait(5), 11)
+        return frame
+
+    def test_a_region_shows_only_that_part_of_the_desktop(self):
+        # 8x6 from 2,3: the patch at 3..4, 4..6 of the desktop is at 1..2, 1..3 of the frame.
+        for quality, base, patch in (("auto", (17, 34, 51, 255), (68, 85, 102, 255)),
+                                     ("low", (0, 0, 255, 255), (255, 255, 0, 255))):
+            expected = bytearray(bytes(base) * (8 * 6))
+            for y in range(1, 4):
+                offset = (y * 8 + 1) * 4
+                expected[offset:offset + 8] = bytes(patch) * 2
+            self.assertEqual(self.region_frame("8x6+2+3", quality), expected, quality)
+
+    def test_a_region_past_the_desktops_edge_is_cut_to_it(self):
+        p = self.start(stall=False, pixels=True, config="region=100x100+60+44\n")
+        self.assertEqual(self.first_frame(p, (4, 4)), bytes((17, 34, 51, 255)) * 16)
+        p.terminate()
+        self.assertEqual(p.wait(5), 11)
+
+    def test_a_region_outside_the_desktop_or_malformed_shows_all_of_it(self):
+        for region in ("10x10+64+0", "not-a-region", "0x5+1+1"):
+            p = self.start(stall=False, pixels=True, config=f"region={region}\n")
+            self.first_frame(p)
+            p.terminate()
+            p.wait(5)
+
+    def test_the_pointer_lands_on_the_region_and_stays_there(self):
+        got, _ = self.clip_session([(0.2, b"mouse 1 1"), (0.3, b"mouse 50 -5")], config="region=8x6+2+3\n")
+        self.assertIn(struct.pack(">BBHH", 5, 0, 3, 4), got)
+        self.assertIn(struct.pack(">BBHH", 5, 0, 9, 3), got)
+
+    def first_frame(self, p, size=(64, 48)):
         """The session's frame once it has drawn the first update, as the view would map it."""
         ui = socket.socket(socket.AF_UNIX)
         self.addCleanup(ui.close)
@@ -155,8 +190,9 @@ class VncSession(unittest.TestCase):
                     for fd in fds:
                         self.addCleanup(os.close, fd)
                         frame_fd = fd
-        self.assertIn(b"frame 64 48 256\n", received)
-        return os.pread(frame_fd, 64 * 48 * 4, 0)
+        w, h = size
+        self.assertIn(f"frame {w} {h} {w * 4}\n".encode(), received)
+        return os.pread(frame_fd, w * h * 4, 0)
 
     def test_a_server_stalling_mid_message_ends_the_session(self):
         p = self.start(stall=True)
@@ -171,23 +207,25 @@ class VncSession(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 10)
 
     def test_a_desktop_past_8192_a_side_ends_the_session(self):
-        # 65535x65535 would be a 17 GB shared framebuffer, mapped by the manager window.
-        p = self.start(stall=False, size=(65535, 65535))
-        try:
-            rc = p.wait(15)
-        except subprocess.TimeoutExpired:
-            self.fail("omaremote-vnc took a 65535x65535 desktop")
-        log = p.stdout.read()
-        self.assertIn("larger than OMARemote shows", log)
-        self.assertNotIn("connected to fake", log)
-        self.assertNotEqual(rc, 0)
+        # 65535x65535 would be a 17 GB shared framebuffer, mapped by the manager window. With a
+        # region the frame is small, but the whole desktop is still decoded: the same bound holds.
+        for config in ("", "region=10x10+0+0\n"):
+            p = self.start(stall=False, size=(65535, 65535), config=config)
+            try:
+                rc = p.wait(15)
+            except subprocess.TimeoutExpired:
+                self.fail(f"omaremote-vnc took a 65535x65535 desktop ({config!r})")
+            log = p.stdout.read()
+            self.assertIn("larger than OMARemote shows", log, config)
+            self.assertNotIn("connected to fake", log, config)
+            self.assertNotEqual(rc, 0, config)
 
-    def clip_session(self, lines=(), cuts=(), until=1.0, pixels=True, burst=0):
+    def clip_session(self, lines=(), cuts=(), until=1.0, pixels=True, burst=0, config=""):
         """Attaches as the view does. lines: (seconds after connecting, line) sent to the session;
         cuts: what the server sends, see fake_server. Returns what the server got, and the
         clipboard texts the session passed to the view ("-" for empty)."""
         got = bytearray()
-        p = self.start(stall=False, pixels=pixels, got=got, cuts=cuts, burst=burst)
+        p = self.start(stall=False, pixels=pixels, got=got, cuts=cuts, burst=burst, config=config)
         view = socket.socket(socket.AF_UNIX)
         for _ in range(50):
             try:

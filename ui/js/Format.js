@@ -50,7 +50,7 @@ function displayLabel(c, monitorScale) {
     if (c.protocol === "vnc") {
         var how = c.vncScaling === "native" ? "Native pixels" : c.vncScaling === "resize" ? "Remote follows tab size" : "Scaled to fit"
         var quality = c.vncQuality === "high" ? "high quality" : c.vncQuality === "low" ? "low bandwidth" : "auto quality"
-        return "Tab · " + how + " · " + quality + (c.viewOnly ? " · view only" : "")
+        return "Tab · " + how + " · " + quality + (c.vncRegion ? " · region " + c.vncRegion : "") + (c.viewOnly ? " · view only" : "")
     }
     var mode = c.display === "fixed" ? c.width + "×" + c.height + " scaled to fit"
              : "Follows size" // Fullscreen is said by openInLabel

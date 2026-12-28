@@ -714,6 +714,17 @@ class Vnc(unittest.TestCase):
         self.assertIn("scaling=fit", lines)
         self.assertFalse(any(l.startswith("password=") for l in lines))
 
+    def test_region_reaches_the_session_normalised(self):
+        self.assertIn("region=2560x1440+2560+0",
+                      session.build_vnc_config(conn(protocol="vnc", vncRegion=" 2560x1440+02560+0 ")))
+        self.assertFalse(any(l.startswith("region=") for l in session.build_vnc_config(conn(protocol="vnc"))))
+
+    def test_a_region_that_is_not_one_is_refused(self):
+        for bad in ("2560x1440", "0x10+0+0", "8193x10+0+0", "10x10+65536+0", "10x10-5+0", "10x10+0+0\nhost=x",
+                    "axb+c+d"):
+            with self.assertRaises(ValueError, msg=bad):
+                session.build_vnc_config(conn(protocol="vnc", vncRegion=bad))
+
     def test_vnc_client_is_found_by_protocol(self):
         self.assertTrue(session.tab_client("vnc").endswith("omaremote-vnc"))
         self.assertTrue(session.tab_client("rdp").endswith("omaremote-rdp"))
