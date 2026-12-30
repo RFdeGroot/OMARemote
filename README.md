@@ -1,8 +1,9 @@
 # OMARemote
 
-A keyboard-first remote desktop client for [Omarchy](https://omarchy.org), styled after
-[Flea](https://github.com/thisisgm/flea): a Quickshell UI built from Omarchy's own shell components
-(`/usr/share/omarchy/shell/Commons` and `Ui`), so it follows your theme, live.
+**A keyboard-first remote desktop client for [Omarchy](https://omarchy.org).** RDP, VNC and SSH, plus
+other Omarchy desktops over Gliff, in one app that feels like part of Omarchy.
+
+The interface is built with Quickshell from Omarchy's own shell components, so it follows your theme, live.
 
 OMARemote 0.9 in 30 seconds: another Omarchy desktop over Gliff, then RDP, VNC and SSH.
 
