@@ -549,6 +549,24 @@ fi
         result, _, err = self.run_view(False, lines=lines)
         self.assertEqual(result["cursors"], 1, err)
 
+    # Issue #8: a width that is no multiple of 64 pixels (256 bytes a row) comes out scrambled on
+    # Hyprland's CPU cursor path (NVIDIA), so the picture gets a transparent right side.
+    def padded(self, width, expected):
+        self.stub(b"")
+        lines = [b"cursor 1 7 3 %d 20 " % width + base64.b64encode(b"\xff" * width * 20 * 4), b"cursor-set 1"]
+        result, _, err = self.run_view(False, lines=lines)
+        self.assertEqual(result["cursor"], {"width": expected, "height": 20, "left": 0, "right": width - 1,
+                                            "hotX": 7, "hotY": 3}, err)
+
+    def test_a_narrow_cursor_is_padded_to_whole_rows(self):
+        self.padded(36, 64)
+
+    def test_a_cursor_just_over_a_row_is_padded_to_the_next(self):
+        self.padded(65, 128)
+
+    def test_a_cursor_of_whole_rows_is_left_as_it_is(self):
+        self.padded(64, 64)
+
 
 if __name__ == "__main__":
     unittest.main()

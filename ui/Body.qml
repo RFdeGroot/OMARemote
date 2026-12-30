@@ -322,8 +322,9 @@ FocusScope {
         var known = {}
         for (var i = 0; i < Sessions.sessions.length; i++)
             known[Sessions.sessions[i].id] = true
-        Sessions.launchInTab(connectionId, Math.round(size.width * dpr), Math.round(size.height * dpr), Math.round(dpr * 100))
-        pendingTabs = waiting().concat([Object.assign({ connection: connectionId, known: known, at: Date.now() }, entry)])
+        var sid = Sessions.newId() // so that closing() can stop it before it is listed
+        Sessions.launchInTab(connectionId, Math.round(size.width * dpr), Math.round(size.height * dpr), Math.round(dpr * 100), sid)
+        pendingTabs = waiting().concat([Object.assign({ connection: connectionId, sid: sid, known: known, at: Date.now() }, entry)])
     }
     // A launch whose session never showed up (refused before it had a record) is forgotten, so that
     // it cannot take a later session into its place.
@@ -526,6 +527,13 @@ FocusScope {
             if (s.tab && s.view !== "window" && Sessions.isActive(s))
                 Sessions.stop(s.id)
         }
+        // Launched into a tab a moment ago and not listed yet: those too.
+        var launched = waiting().map(function (p) { return p.sid })
+        for (var conn in replacing)
+            launched.push(replacing[conn].sid)
+        for (var j = 0; j < launched.length; j++)
+            if (!list.some(function (x) { return x.id === launched[j] }))
+                Sessions.stop(launched[j])
     }
 
     function popOut(id) {
@@ -599,11 +607,12 @@ FocusScope {
         var known = {} // another session to it opened just before is not the new one
         for (var i = 0; i < Sessions.sessions.length; i++)
             known[Sessions.sessions[i].id] = true
-        next[c.id] = { old: s.id, at: Date.now(), known: known, shown: "", cancelled: false }
+        var sid = Sessions.newId()
+        next[c.id] = { old: s.id, sid: sid, at: Date.now(), known: known, shown: "", cancelled: false }
         replacing = next
         say("Reconnecting to " + (c.name || c.host) + "…")
         var dpr = Sessions.monitorScale / 100
-        Sessions.launchInTab(c.id, Math.round(sessionArea.width * dpr), Math.round(sessionArea.height * dpr), Math.round(dpr * 100))
+        Sessions.launchInTab(c.id, Math.round(sessionArea.width * dpr), Math.round(sessionArea.height * dpr), Math.round(dpr * 100), sid)
     }
 
     function replaceTab(from, to) {
@@ -619,7 +628,7 @@ FocusScope {
             showTab(to)
     }
 
-    // The reconnects under way, each {old, at (ms), known (the sessions there were), shown (the new session once it has the tab),
+    // The reconnects under way, each {old, sid (the id its new session gets), at (ms), known (the sessions there were), shown (the new session once it has the tab),
     // cancelled (its tab was closed meanwhile)}.
     function stepReplacing() {
         var next = Object.assign({}, replacing)
@@ -2484,6 +2493,7 @@ FocusScope {
         else if (parts[0] === "divider") dragDivider(parts[1] || "", parseFloat(parts[2]))
         else if (a === "zoom") toggleZoom()
         else if (a === "closepane") closeTab(currentTab)
+        else if (a === "closing") closing()
         else if (a === "closewhole") closeWholeTab(currentTab)
         else if (a === "next" || a === "previous") cycleTab(a === "next" ? 1 : -1)
         else if (a === "addmenu") tabBar.pressAdd()

@@ -45,6 +45,7 @@ SCRIPT = """
                 if (parts[0] === "wait") wait = parseInt(parts[1])
                 else if (parts[0] === "reconnect") w.reconnect()
                 else if (parts[0] === "closing") w.closing()
+                else if (parts[0] === "totab") w.toTab(false)
                 else if (parts[0] === "state")
                     console.log("STATE " + parts[1] + " " + JSON.stringify({ sid: w.sessionId,
                         pending: w.pendingConnection, notice: w.notice }))
@@ -199,6 +200,10 @@ class InItsOwnWindow(unittest.TestCase):
         self.assertEqual(viewed(w), ["s-one"])
         # Closing: the window's own and the one it launched, never the other.
         self.assertEqual(sorted(w.of("stop")), sorted(["stop s-one --wait", f"stop {w.launched()} --wait"]))
+
+    def test_moved_to_a_tab_during_a_reconnect_the_new_session_stops(self):
+        w = Window(self, LIVE, [WAIT, "reconnect", "totab", "wait:500"], {})
+        self.assertEqual(w.of("stop"), [f"stop {w.launched()} --wait"])  # the one moved runs on
 
     def test_closed_right_after_reconnect_the_new_session_stops(self):
         w = Window(self, ENDED, [WAIT, "reconnect", "closing", "wait:500"], {})

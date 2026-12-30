@@ -2232,6 +2232,28 @@ class Views(unittest.TestCase):
             for bad in (sid, "", "../x", "s-new", "20261228-120000-0A1B2C", sid + "\n"):
                 self.assertEqual(session.launch("web", None, bad), 2)
 
+    def test_the_command_line_reaches_launch_and_stop(self):
+        sid = "20261228-120000-0a1b2c"
+        with mock.patch.object(session, "migrate_legacy"), mock.patch.object(session, "launch") as launch, \
+                mock.patch.object(session, "stop") as stop, mock.patch.object(session, "stop_launched") as wait:
+            session.main(["x", "launch", "c-1", "--tab", "800x600@100", "--session", sid])
+            session.main(["x", "launch", "c-1"])
+            session.main(["x", "stop", sid, "--wait"])
+            session.main(["x", "stop", "s1"])
+        self.assertEqual(launch.call_args_list, [mock.call("c-1", {"width": 800, "height": 600, "scale": 100}, sid),
+                                                 mock.call("c-1", None, None)])
+        wait.assert_called_once_with(sid)
+        stop.assert_called_once_with("s1")
+
+    def test_launch_gives_the_session_the_id_asked_for(self):
+        sid, out = "20261228-120000-0a1b2c", io.StringIO()
+        with mock.patch.object(session, "find_connection", return_value={"id": "c-1", "host": "h"}), \
+                mock.patch.object(session, "load_connections", return_value=[]), \
+                mock.patch.object(session.os, "fork", return_value=1), \
+                mock.patch.object(session.os, "waitpid"), contextlib.redirect_stdout(out):
+            self.assertEqual(session.launch("c-1", None, sid), 0)
+        self.assertEqual(out.getvalue(), sid + "\n")
+
     def test_a_fifo_at_the_stop_marker_never_holds_up_a_stop(self):
         pid = self._orphan()
         try:

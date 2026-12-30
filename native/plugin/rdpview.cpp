@@ -415,7 +415,10 @@ void RdpView::handleLine(const QByteArray& line)
 		{
 			QImage img(reinterpret_cast<const uchar*>(pixels.constData()), width, height, width * 4,
 			           QImage::Format_ARGB32);
-			QPixmap pm = QPixmap::fromImage(img.copy());
+			// Transparent on the right up to a multiple of 64 pixels (256 bytes a row): Qt pads the rows
+			// of a cursor's buffer to that, and Hyprland's CPU cursor path (NVIDIA) reads them as if
+			// there were no padding, which scrambles any other width (issue #8).
+			QPixmap pm = QPixmap::fromImage(img.copy(0, 0, (width + 63) / 64 * 64, height));
 			// The server drew it for its own scale, which matches ours: show it pixel for pixel.
 			pm.setDevicePixelRatio(devicePixelRatio());
 			const qreal dpr = devicePixelRatio();
@@ -611,6 +614,19 @@ void RdpView::handleLine(const QByteArray& line)
 		m_prompt.clear();
 		emit promptChanged();
 	}
+}
+
+QVariantMap RdpView::cursorPicture() const
+{
+	const QPixmap pm = cursor().pixmap();
+	const QImage img = pm.toImage();
+	int left = img.width(), right = -1;
+	for (int y = 0; y < img.height(); y++)
+		for (int x = 0; x < img.width(); x++)
+			if (qAlpha(img.pixel(x, y)))
+				left = std::min(left, x), right = std::max(right, x);
+	return { { "width", img.width() }, { "height", img.height() }, { "left", left }, { "right", right },
+		     { "hotX", cursor().hotSpot().x() }, { "hotY", cursor().hotSpot().y() } };
 }
 
 void RdpView::setState(const QString& state, int code)

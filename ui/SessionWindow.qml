@@ -161,6 +161,7 @@ FocusScope {
         if (!live)
             return
         movingToTab = true
+        endReconnect()
         Quickshell.execDetached([Sessions.bin, "view", sessionId, "tab"])
         Quickshell.execDetached(["uwsm-app", "--", launcher, "adopt", sessionId].concat(home ? ["--home"] : []))
         Qt.callLater(function () { if (root.host) root.host.quit() })
@@ -187,12 +188,19 @@ FocusScope {
 
     // Called as the window closes: a live session ends with it, unless it moved to a tab.
     function closing() {
-        if (replacedSession !== "" && replacedSession !== sessionId)
-            Sessions.stop(replacedSession) // a reconnect under way: the old one ran behind the new one
-        if (pendingConnection !== "" && sessionId !== launchedId)
-            Sessions.stopLaunched(launchedId) // its new one, not shown here yet
+        endReconnect()
         if (!movingToTab && live)
-            Sessions.stopLaunched(sessionId)
+            Sessions.stop(sessionId)
+    }
+
+    // A reconnect under way ends with the session shown here: the other one of the two stops.
+    function endReconnect() {
+        if (replacedSession !== "" && replacedSession !== sessionId)
+            Sessions.stop(replacedSession) // the old one ran behind the new one
+        if (pendingConnection !== "" && sessionId !== launchedId)
+            Sessions.stop(launchedId) // the new one, not shown here yet
+        pendingConnection = ""
+        replacedSession = ""
     }
 
     Connections {

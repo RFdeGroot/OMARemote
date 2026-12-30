@@ -157,6 +157,7 @@ public:
 	Q_INVOKABLE void search(const QString& needle);
 	Q_INVOKABLE void searchStep(bool older);
 	Q_INVOKABLE int cachedCursors() const { return int(m_cursors.size()); } // for tests
+	Q_INVOKABLE QVariantMap cursorPicture() const; // for tests: the cursor's size, hotspot and opaque pixels
 	Q_INVOKABLE QRectF pictureOnScreen() const; // for tests: in screen pixels
 
 signals:

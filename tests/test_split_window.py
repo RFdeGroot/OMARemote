@@ -206,7 +206,7 @@ class InTheWindow(unittest.TestCase):
         self.assertEqual(w.states["whole"]["tabs"], ["r-one"])
         self.assertEqual(w.states["whole"]["splits"], [])
         self.assertEqual(sorted(c for c in w.calls if c.startswith("stop")),
-                         ["stop s-new-1", "stop s-new-2", "stop s-one"])
+                         ["stop s-new-1 --wait", "stop s-new-2 --wait", "stop s-one --wait"])
 
     def test_the_pane_given_the_keyboard_is_the_active_one(self):
         w = Window(self, BOTH, ["tab:s-one", "split:right", WAIT, "grab:s-one", "wait:300", "state:a", "tab:r-one",
@@ -268,6 +268,20 @@ class InTheWindow(unittest.TestCase):
         self.assertEqual([c for c in w.calls if c.startswith("stop")], [])
         self.assertEqual(len([c for c in w.calls if c.startswith("launch")]), 2)
 
+    def closed_during(self, *actions):
+        """The window closed right after a launch that is not listed yet: what it stopped."""
+        w = Window(self, SSH, ["tab:s-one", *actions, "closing"])
+        (launch,), stops = w.launches(), [c for c in w.calls if c.startswith("stop")]
+        self.assertRegex(launch, r"--session [0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
+        # The test's window lives on after closing: a reconnect may stop the old one once more.
+        self.assertEqual(set(stops), {"stop s-one --wait", f"stop {launch.split()[-1]} --wait"})
+
+    def test_closing_the_window_stops_a_session_just_launched(self):
+        self.closed_during("another")
+
+    def test_closing_the_window_stops_a_reconnects_new_session(self):
+        self.closed_during("reconnect")
+
     def test_a_failed_pane_stays_and_reconnects_in_its_place(self):
         def fail(w):
             w.change("s-new-1", state="failed", error="connection lost", ended=int(time.time()))
@@ -324,7 +338,7 @@ class InTheWindow(unittest.TestCase):
                          (["s-one"], [], "s-one"))
         self.assertEqual(w.states["tab"]["items"][-1], "Close tab")
         self.assertEqual((w.states["none"]["tabs"], w.states["none"]["current"]), ([], "home"))
-        self.assertEqual([c for c in w.calls if c.startswith("stop")], ["stop s-new-1", "stop s-one"])
+        self.assertEqual([c for c in w.calls if c.startswith("stop")], ["stop s-new-1 --wait", "stop s-one --wait"])
 
 
 if __name__ == "__main__":

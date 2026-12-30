@@ -105,12 +105,8 @@ Singleton {
             Quickshell.execDetached([bin, "focus", "pid", String(pid)])
     }
 
+    // Also one launched a moment ago, not listed yet or its client not running: stopped once it is.
     function stop(sid) {
-        Quickshell.execDetached([bin, "stop", sid])
-    }
-
-    // One launched a moment ago, perhaps not listed or not running yet: stopped once it is.
-    function stopLaunched(sid) {
         Quickshell.execDetached([bin, "stop", sid, "--wait"])
     }
 

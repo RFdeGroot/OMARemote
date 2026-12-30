@@ -6587,8 +6587,11 @@ def supervise(conn, sid, tab=None):
     signal.signal(signal.SIGTERM, forward)
     signal.signal(signal.SIGINT, forward)
 
-    proc.stdin.write("\n".join(args) + "\n")
-    proc.stdin.close()
+    try:
+        proc.stdin.write("\n".join(args) + "\n")
+        proc.stdin.close()
+    except BrokenPipeError:
+        pass  # stopped before it read them: its exit below says how it ended
     del password, args
 
     def on_line(line):
