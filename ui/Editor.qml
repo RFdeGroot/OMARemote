@@ -38,6 +38,7 @@ Rectangle {
     // Fields for user, domain and password show for these two; the rest name a credential set.
     readonly property bool ownCredentials: d.credential === "custom" || d.credential === "new"
     readonly property bool hasStoredPassword: d.credential === "custom" && !!d.id && Sessions.secrets["connection:" + d.id] === true
+    readonly property bool isEntra: isRdp && d.security === "entra" // signs in with Microsoft: no password here
     readonly property bool hasGateway: isRdp && !!String(d.gateway || "").trim()
     readonly property bool hasStoredGatewayPassword: !!d.gatewaySavePassword && !!d.id && Sessions.secrets["gateway:" + d.id] === true
     readonly property var groupInfo: { Store.groupSettings; Store.credentials; return Store.group(d.group) }
@@ -391,7 +392,7 @@ Rectangle {
                 }
                 FormRow {
                     label: "Password"
-                    visible: root.ownCredentials && !root.viaSsh
+                    visible: root.ownCredentials && !root.viaSsh && !root.isEntra
                     Input {
                         id: passwordField
                         maximumLength: Limits.password
@@ -411,7 +412,7 @@ Rectangle {
                 FormRow {
                     label: "Save credentials"
                     help: root.d.credential === "new" ? "As a set others can use" : "Password in your keyring"
-                    visible: root.ownCredentials && !root.viaSsh
+                    visible: root.ownCredentials && !root.viaSsh && !root.isEntra
                     Check {
                         checked: !!root.d.savePassword
                         onToggled: root.set("savePassword", !checked)
@@ -419,7 +420,7 @@ Rectangle {
                 }
                 FormRow {
                     label: "Password"
-                    visible: !root.ownCredentials && !root.viaSsh
+                    visible: !root.ownCredentials && !root.viaSsh && !root.isEntra
                     Text {
                         textFormat: Text.PlainText
                         width: parent.width
@@ -707,10 +708,11 @@ Rectangle {
                 FormRow {
                     inherited: root.fromGroup("security")
                     label: "Security"
+                    help: root.isEntra ? "A PC joined to Microsoft Entra ID: you sign in in a browser window, at the PC's name (not its IP)" : ""
                     visible: root.isRdp
                     Segment {
                         value: root.d.security || "auto"
-                        options: [{ value: "auto", label: "Auto" }, { value: "nla", label: "NLA" }, { value: "tls", label: "TLS" }, { value: "rdp", label: "RDP" }]
+                        options: [{ value: "auto", label: "Auto" }, { value: "nla", label: "NLA" }, { value: "tls", label: "TLS" }, { value: "rdp", label: "RDP" }, { value: "entra", label: "Entra" }]
                         onPicked: function (v) { root.set("security", v) }
                     }
                 }
