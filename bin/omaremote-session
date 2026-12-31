@@ -85,6 +85,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import uuid
 
 APP = "omaremote"
@@ -151,7 +152,7 @@ DEFAULTS = {
     "microphone": False,
     "homeDrive": False,
     "grabKeyboard": False,
-    "security": "auto",      # auto | nla | tls | rdp
+    "security": "auto",      # auto | nla | tls | rdp | entra (a PC joined to Microsoft Entra ID)
     "ignoreCert": False,
     "network": "auto",       # auto | lan | broadband | modem
     "gateway": "",
@@ -658,10 +659,10 @@ def _effective(conn, groups):
 def _signs_in_here(conn, groups):
     """Whether this system would send credentials to wherever the connection points: a saved
     password (the connection's or its gateway's), a credential set, its group's set, a chosen
-    SSH key (also written into ~/.ssh/omaremote.conf for that host), or what a password manager
-    copies (Copied passwords)."""
+    SSH key (also written into ~/.ssh/omaremote.conf for that host), what a password manager
+    copies (Copied passwords), or the Microsoft session of the sign-in window."""
     if conn.get("savePassword") or conn.get("gatewaySavePassword") or (conn.get("sshKey") or "").strip() \
-            or conn.get("clipboardPasswords") is True:
+            or conn.get("clipboardPasswords") is True or is_entra(conn):
         return True
     mode = conn.get("credential") or "custom"
     if mode == "inherit":
@@ -4429,6 +4430,117 @@ def gateway_element(key, value):
     return element
 
 
+def is_entra(conn):
+    """An RDP connection that signs in with Microsoft, in a browser window (sign_in)."""
+    return (conn.get("protocol") or "rdp") == "rdp" and conn.get("security") == "entra"
+
+
+# The Microsoft sign-in window: a browser that can be told to say where it is (Chromium's), the first
+# one that is installed. Its profile is OMARemote's own: it keeps the Microsoft session, so that the
+# next connection signs in by itself, and holds nothing else.
+SIGN_IN_BROWSERS = ("microsoft-edge-stable", "google-chrome-stable", "chromium", "brave", "brave-browser", "vivaldi-stable")
+SIGN_IN_HOST = "login.microsoftonline.com"
+SIGN_IN_DONE = f"https://{SIGN_IN_HOST}/common/oauth2/nativeclient"
+SIGN_IN_PROFILE = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), APP, "sign-in")
+
+
+def sign_in_browser():
+    return next((path for path in map(shutil.which, SIGN_IN_BROWSERS) if path), None)
+
+
+def sign_in(url, browser, profile=SIGN_IN_PROFILE):
+    """Opens Microsoft's sign-in page and returns the address it ends on, which holds the code; None
+    when the window was closed first. ValueError when Microsoft refused, with its error's name. The
+    browser is watched over a private pipe (no port), and only for the addresses of its pages."""
+    asked = urllib.parse.urlsplit(url)
+    if asked.scheme != "https" or asked.netloc != SIGN_IN_HOST:
+        raise ValueError("not a Microsoft sign-in address")
+    asked = urllib.parse.parse_qs(asked.query)
+    if asked.get("redirect_uri") != [SIGN_IN_DONE]:  # the window would wait for an answer it never sees
+        raise ValueError("the answer would not come back to the sign-in window")
+    state = asked.get("state")
+    os.makedirs(profile, mode=0o700, exist_ok=True)
+    os.chmod(profile, 0o700)
+    # One window at a time: a second browser on this profile would hand over to the first and end.
+    lock = os.open(os.path.join(profile, "omaremote.lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    pid = None
+    pipes = []
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for _ in range(2):
+            for fd in os.pipe():
+                pipes.append(fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 10))  # away from 3 and 4, its own
+                os.close(fd)
+        to_read, to_write, from_read, from_write = pipes
+        null = os.open(os.devnull, os.O_RDWR | os.O_CLOEXEC)
+        env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD" and not k.startswith("_STDBUF")}  # stdbuf's
+        pid = os.posix_spawn(browser, [browser, "--remote-debugging-pipe", "--user-data-dir=" + profile, "--no-first-run",
+                                       "--no-default-browser-check", "--disable-extensions", "--window-size=520,720",
+                                       "--app=" + url], env,
+                             file_actions=[(os.POSIX_SPAWN_DUP2, null, fd) for fd in (0, 1, 2)]
+                             + [(os.POSIX_SPAWN_DUP2, to_read, 3), (os.POSIX_SPAWN_DUP2, from_write, 4)],
+                             setsid=True, setsigdef=[signal.SIGPIPE])
+        for fd in (null, to_read, from_write):
+            os.close(fd)
+        pipes = [to_write, from_read]
+
+        def tell(number, method, params):
+            os.write(to_write, json.dumps({"id": number, "method": method, "params": params}).encode() + b"\0")
+
+        found, refused, data = None, None, b""
+        try:
+            tell(1, "Target.setDiscoverTargets", {"discover": True})
+            while not found and not refused:
+                chunk = os.read(from_read, 65536)
+                if not chunk or len(data) > 1 << 24:
+                    break
+                *messages, data = (data + chunk).split(b"\0")
+                for raw in messages:
+                    at = ((json.loads(raw).get("params") or {}).get("targetInfo") or {}).get("url") or ""
+                    base, _, query = at.partition("?")
+                    query = urllib.parse.parse_qs(query.partition("#")[0])
+                    if base != SIGN_IN_DONE or query.get("state") != state:
+                        continue
+                    if query.get("code"):
+                        found = at
+                    elif query.get("error"):
+                        refused = re.sub(r"[^a-z_]", "", query["error"][0])[:60] or "unknown"
+            tell(2, "Browser.close", {})
+            while os.read(from_read, 65536):  # until it has written its session away
+                pass
+        except (OSError, ValueError):
+            pass  # the window is gone
+        if refused:
+            raise ValueError(refused)
+        return found
+    finally:
+        for fd in pipes:
+            os.close(fd)
+        if pid:
+            os.waitpid(pid, 0)
+        os.close(lock)
+
+
+def sign_in_command():
+    """sign-in: the address on stdin, the one that holds the code on stdout (both of them omaremote-rdp's
+    pipes). 0 done, 1 closed, 2 refused or impossible, with the reason on stderr (the session's log)."""
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    browser = sign_in_browser()
+    try:
+        if not browser:
+            raise ValueError("no browser for it")
+        found = sign_in(sys.stdin.readline(65536).strip(), browser)
+    except (OSError, ValueError) as e:
+        print(f"[omaremote] the Microsoft sign-in failed: {e}", file=sys.stderr)
+        return 2
+    if not found:
+        print("[omaremote] the Microsoft sign-in window was closed", file=sys.stderr)
+        return 1
+    print(found)
+    return 0
+
+
 def build_args(conn, password=None, auto_scale=100, tab=None, gateway_password=None):
     """FreeRDP arguments for one connection, one argument per entry (fed to /args-from:stdin).
 
@@ -4448,7 +4560,7 @@ def build_args(conn, password=None, auto_scale=100, tab=None, gateway_password=N
         args.append(f"/u:{c['username']}")
     if c["domain"]:
         args.append(f"/d:{c['domain']}")
-    if password:
+    if password and not is_entra(c):
         args.append(f"/p:{password}")
 
     display = c["display"]
@@ -4497,6 +4609,11 @@ def build_args(conn, password=None, auto_scale=100, tab=None, gateway_password=N
     # Transport.
     if c["security"] in ("nla", "tls", "rdp"):
         args.append(f"/sec:{c['security']}")
+    elif is_entra(c):
+        # Microsoft knows the PC by its name: FreeRDP asks for a sign-in to exactly that one.
+        if re.fullmatch(r"[0-9.]+|.*:.*", host.strip("[]")):
+            raise ValueError("a PC joined to Entra ID is reached by its name, not by an IP address")
+        args.append("/sec:aad")
     if c["ignoreCert"]:
         args.append("/cert:ignore")
     args.append(f"/network:{c['network'] if c['network'] in ('lan', 'broadband', 'modem') else 'auto'}")
@@ -5362,6 +5479,7 @@ STAGES = (
     ("tls_config_check_certificate", "Checking certificate"),
     ("credssp_auth_init", "Signing in"),
     ("Credentials required", "Waiting for credentials"),
+    ("waiting for the Microsoft sign-in", "Signing in with Microsoft, in a window of its own"),
     ("rdp_client_connect_license", "Checking license"),
 )
 AUTH_RE = re.compile(r"Negotiated mechanism: (Kerberos|NTLM)")
@@ -6495,8 +6613,8 @@ def session_name(conn, sessions):
 def supervise(conn, sid, tab=None):
     """Runs detached: starts the session's client, follows its log, records state until it exits."""
     protocol = conn.get("protocol") or "rdp"
-    if protocol in ("vnc", "ssh", "gliff") and not tab:
-        tab = {"width": 1280, "height": 800, "scale": 100}  # VNC, SSH and Gliff sessions always live in a tab
+    if (protocol in ("vnc", "ssh", "gliff") or is_entra(conn)) and not tab:
+        tab = {"width": 1280, "height": 800, "scale": 100}  # VNC, SSH, Gliff and Entra sessions always live in a tab
     log_path = os.path.join(SESSIONS_DIR, sid + ".log")
     socket_path = session_socket(sid) if tab else None
     state = {
@@ -6511,13 +6629,13 @@ def supervise(conn, sid, tab=None):
         # or, for a session without a tab renderer, FreeRDP's own window.
         "view": "tab" if tab else "window", "viewer": None,
     }
-    if protocol in ("vnc", "ssh", "gliff"):
+    if protocol in ("vnc", "ssh", "gliff") or is_entra(conn):
         state["stage"] = "Connecting"
     write_session(state)
     krb_env = {}
     search = search_domains()  # read once: a DHCP renewal mid-launch must not split the realm
     saved_conn, full_name_found = conn, True
-    if protocol == "rdp":
+    if protocol == "rdp" and not is_entra(conn):  # Entra ID has no part in Kerberos
         conn, full_name_found = launch_conn(conn, search)  # state keeps the host as saved
         try:
             krb_env = kerberos_env(conn, resolv_conf=search)
@@ -6528,6 +6646,8 @@ def supervise(conn, sid, tab=None):
     if conn.get("savePassword") and conn.get("secretId"):
         password = secret_get(conn["secretId"], conn.get("secretKind", "connection"))
     try:
+        if is_entra(conn) and not sign_in_browser():
+            raise ValueError("signing in with Microsoft needs Edge, Chrome, Chromium, Brave or Vivaldi")
         if protocol == "vnc":
             args = build_vnc_config(conn, password=password)
         elif protocol == "ssh":
@@ -6551,7 +6671,7 @@ def supervise(conn, sid, tab=None):
         return 1
     env = dict(os.environ, SDL_APP_ID=SESSION_APP_ID, WLOG_LEVEL=os.environ.get("WLOG_LEVEL", "INFO"),
                **krb_env)
-    if protocol == "rdp":
+    if protocol == "rdp" and not is_entra(conn):
         set_krb_realms(env, conn, search, saved_conn)
     # The stage markers below are DEBUG lines; raise only their tags, not the whole log.
     env.setdefault("WLOG_FILTER", "com.freerdp.core.nego:DEBUG,com.freerdp.core.auth:DEBUG,com.winpr.negotiate:DEBUG")
@@ -6566,6 +6686,8 @@ def supervise(conn, sid, tab=None):
             return 1
         command = [client]  # reads its arguments from stdin
         env["OMAREMOTE_SOCKET"] = socket_path
+        if is_entra(conn):
+            env["OMAREMOTE_SIGN_IN"] = os.path.abspath(__file__)
     else:
         command = [CLIENT, "/args-from:stdin"]
     try:
@@ -7072,6 +7194,8 @@ def main(argv):
     if cmd == "terminal-glass":
         print(json.dumps(terminal_glass()))
         return 0
+    if cmd == "sign-in" and not rest:
+        return sign_in_command()
     if cmd == "secret" and len(rest) in (2, 3):
         # secret <set|clear|has> <connection-id>   or   secret <set|clear|has> credential <set-id>
         # or   secret <set|clear|has> gateway <connection-id>

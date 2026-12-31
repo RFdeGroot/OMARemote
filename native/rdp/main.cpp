@@ -38,14 +38,18 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
+#include <spawn.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <cerrno>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -722,6 +726,123 @@ static BOOL authenticate(freerdp* instance, char** username, char** password, ch
 	return TRUE;
 }
 
+// The Microsoft sign-in, in a browser window that OMAREMOTE_SIGN_IN (omaremote-session sign-in) opens: the address
+// goes to its stdin, the address Microsoft redirects to comes back on its stdout. That one holds a code good for
+// one token: it is never logged. The session goes on serving the UI while it waits. "" when nothing came back,
+// with the program's exit status in *status (-1: not started, or ended by us).
+static std::string sign_in(rdpContext* ctx, const std::string& url, int* status)
+{
+	State* st = state_of(ctx);
+	*status = -1;
+	const char* program = getenv("OMAREMOTE_SIGN_IN");
+	int in[2], out[2];
+	if (!program || pipe2(in, O_CLOEXEC) != 0)
+		return "";
+	if (pipe2(out, O_CLOEXEC) != 0)
+	{
+		close(in[0]);
+		close(in[1]);
+		return "";
+	}
+	posix_spawn_file_actions_t actions;
+	posix_spawn_file_actions_init(&actions);
+	posix_spawn_file_actions_adddup2(&actions, in[0], 0);
+	posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+	char* const args[] = { const_cast<char*>(program), const_cast<char*>("sign-in"), nullptr };
+	pid_t pid = -1;
+	const int failed = posix_spawn(&pid, program, &actions, nullptr, args, environ);
+	posix_spawn_file_actions_destroy(&actions);
+	close(in[0]);
+	close(out[1]);
+	if (failed)
+	{
+		oma::log("the sign-in window could not be started: %s", strerror(failed));
+		close(in[1]);
+		close(out[0]);
+		return "";
+	}
+	signal(SIGPIPE, SIG_IGN); // it may have ended already
+	const std::string line = url + "\n"; // far below a pipe's buffer: one write takes it
+	const bool sent = write(in[1], line.data(), line.size()) == static_cast<ssize_t>(line.size());
+	close(in[1]);
+	oma::log("waiting for the Microsoft sign-in");
+	std::string got;
+	const uint64_t deadline = oma::now_ms() + 10 * 60 * 1000;
+	bool done = false;
+	while (sent && !done && !st->quit && oma::now_ms() < deadline && got.size() < 65536)
+	{
+		pollfd fd = { out[0], POLLIN, 0 };
+		if (poll(&fd, 1, 100) > 0)
+		{
+			char buf[4096];
+			const ssize_t n = read(out[0], buf, sizeof(buf));
+			if (n > 0)
+				got.append(buf, static_cast<size_t>(n));
+			done = n == 0 || (n < 0 && errno != EINTR);
+		}
+		for (const auto& l : read_lines(st))
+			handle_line(ctx, l);
+	}
+	close(out[0]);
+	if (!done)
+		kill(pid, SIGTERM); // the browser goes with it: it lives as long as its pipe
+	int code = 0;
+	while (waitpid(pid, &code, 0) < 0 && errno == EINTR)
+		;
+	if (!done)
+		return "";
+	*status = WIFEXITED(code) ? WEXITSTATUS(code) : -1;
+	return *status == 0 ? got.substr(0, got.find('\n')) : "";
+}
+
+// An Entra ID joined PC (/sec:aad): what client_cli_get_access_token asks on a terminal, in a window.
+static BOOL get_access_token(freerdp* instance, AccessTokenType type, char** token, size_t count, ...)
+{
+	*token = nullptr;
+	if (type != ACCESS_TOKEN_TYPE_AAD || count < 2)
+		return FALSE;
+	va_list ap;
+	va_start(ap, count);
+	const char* scope = va_arg(ap, const char*);
+	const char* key = va_arg(ap, const char*);
+	va_end(ap);
+	auto* client = reinterpret_cast<rdpClientContext*>(instance->context);
+	// FreeRDP has Microsoft answer to a web page (…/oauth2/nativeclient) only for its own command line
+	// clients, which this setting tells apart; otherwise to ms-appx-web://, which only Windows opens.
+	// Both requests must name the same one. Set for them alone: it also picks FreeRDP's prompts.
+	auto* settings = instance->context->settings;
+	const auto address = [&](auto... what) {
+		const BOOL was = freerdp_settings_get_bool(settings, FreeRDP_UseCommonStdioCallbacks);
+		char* got = freerdp_settings_set_bool(settings, FreeRDP_UseCommonStdioCallbacks, TRUE)
+		                ? freerdp_client_get_aad_url(client, what...) : nullptr;
+		(void)freerdp_settings_set_bool(settings, FreeRDP_UseCommonStdioCallbacks, was);
+		return got;
+	};
+	char* url = address(FREERDP_CLIENT_AAD_AUTH_REQUEST, scope);
+	if (!url)
+		return FALSE;
+	int status = 0;
+	std::string redirect = sign_in(instance->context, url, &status);
+	winpr_zfree(url);
+	if (redirect.empty())
+	{
+		// 1: the window was closed. Anything else: Microsoft said no, or there was no window.
+		freerdp_set_last_error_if_not(instance->context, status == 1 || state_of(instance->context)->quit
+		                                                     ? FREERDP_ERROR_CONNECT_CANCELLED
+		                                                     : FREERDP_ERROR_AUTHENTICATION_FAILED);
+		return FALSE;
+	}
+	char* code = freerdp_client_extract_aad_code(client, redirect.c_str(), redirect.size());
+	explicit_bzero(redirect.data(), redirect.size());
+	char* request = code ? address(FREERDP_CLIENT_AAD_TOKEN_REQUEST, scope, code, key) : nullptr;
+	const BOOL ok = request && client_common_get_access_token(instance, request, token) && *token;
+	winpr_zfree(code); // wiped, then freed
+	winpr_zfree(request);
+	if (!ok)
+		freerdp_set_last_error_if_not(instance->context, FREERDP_ERROR_AUTHENTICATION_FAILED);
+	return ok;
+}
+
 static int logon_error_info(freerdp* instance, UINT32 data, UINT32 type)
 {
 	WLog_INFO(TAG, "logon error info %s [%s]", freerdp_get_logon_error_info_data(data),
@@ -788,6 +909,7 @@ static BOOL client_new(freerdp* instance, rdpContext* context)
 	instance->VerifyCertificateEx = verify_certificate;
 	instance->VerifyChangedCertificateEx = verify_changed_certificate;
 	instance->LogonErrorInfo = logon_error_info;
+	instance->GetAccessToken = get_access_token;
 	return TRUE;
 }
 

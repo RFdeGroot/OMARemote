@@ -35,7 +35,10 @@ can write the sync folder), and **another account** on the same machine.
   a command line, a log (`redact`), connections.json, a sync or export file, or a notification.
 - **Can a synced change send them elsewhere?** A change to where a connection or group points
   (`ADDRESS_KEYS`) waits for the user when this system signs in there (`_signs_in_here`: saved
-  password, credential set, group set, saved gateway password).
+  password, credential set, group set, saved gateway password, the Microsoft session of an Entra ID PC).
+- **The Microsoft sign-in** (`sign_in`): the browser is watched over a private pipe, never a port; only
+  Microsoft's own sign-in address is opened; the address with the code goes from pipe to pipe, never into
+  the log, a file or the clipboard; the profile (0700) is OMARemote's own and holds the Microsoft session.
 - **Does a new setting weaken a check?** It must not sync (`LOCAL_KEYS` / `GROUP_LOCAL_SETTINGS` in
   bin/omaremote-session): certificate checks, security level, user names, keys, arguments,
   and anything that signs in by itself or weakens a lock (`unlockAfter`).

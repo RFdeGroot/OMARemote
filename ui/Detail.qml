@@ -415,6 +415,7 @@ Rectangle {
                 Fact {
                     label: parent.ssh ? "Sign in" : "Password"
                     value: !root.connection ? "" : parent.ssh ? "keys and ssh-agent; ssh asks for anything else"
+                         : root.connection.security === "entra" ? "with Microsoft, in a browser window"
                          : !root.connection.savePassword ? "asks when connecting"
                          : Sessions.passwordStored(root.connection) === false ? "not stored yet" : "stored in keyring"
                 }

@@ -405,6 +405,14 @@ just those, TCP only, through `KRB5_CONFIG`. `/etc/krb5.conf` is never touched.
 - **Kerberos KDC** in the editor pins specific DCs and skips discovery.
 - The session card shows whether the sign-in used Kerberos or NTLM.
 
+### A PC joined to Microsoft Entra ID
+
+For a PC that is joined to Entra ID and no domain, choose **Security → Entra**. Microsoft's sign-in page opens in a small
+window of its own, with whatever your account asks for (a security key works), and the session opens in the tab. It
+needs Edge, Chrome, Chromium, Brave or Vivaldi, and the PC's name as the host: Microsoft does not take an IP address.
+OMARemote never sees or saves a password. The window's browser profile is its own (`~/.local/share/omaremote/sign-in/`)
+and keeps the Microsoft session, so the next connection may not ask again; delete that folder to sign out.
+
 ### A desktop that locked itself
 
 Windows locks a session after a while without input, and then wants the password typed inside
