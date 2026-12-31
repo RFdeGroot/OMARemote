@@ -117,6 +117,10 @@ class Clipboard
 	void onAck(uint32_t id, uint64_t received);
 	void onAbort(uint32_t id);
 
+	// A file of the offer with this serial, opened (the caller closes it); -1 when there is none. For RDP,
+	// whose server reads files piece by piece, from anywhere (../rdp/clip.cpp).
+	int openOffered(uint32_t serial, uint64_t index) const;
+
 	// From the UI: the cancel button of a slow paste.
 	void cancel(uint32_t job);
 

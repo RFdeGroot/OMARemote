@@ -168,7 +168,7 @@ Item {
         // The connection's Clipboard switch; SSH always shares (copying a selection, pasting): its
         // switch is for OSC 52, which omaremote-ssh drops itself. Gliff's session process shares
         // the clipboard itself, so its view never touches it.
-        shareClipboard: !!root.connection && root.connection.protocol !== "gliff"
+        shareClipboard: !!root.connection && root.connection.protocol !== "gliff" && root.connection.protocol !== "rdp"
                         && (root.connection.protocol === "ssh" || root.connection.clipboard !== false)
         // VNC, as Gliff: nothing moves until something is copied during the session.
         offerAtConnect: !!root.connection && root.connection.protocol !== "vnc"

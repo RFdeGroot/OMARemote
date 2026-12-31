@@ -7,7 +7,7 @@ pkgdesc="Keyboard-first remote desktop client (RDP, VNC, SSH) for Omarchy"
 arch=('x86_64' 'aarch64')
 url="https://github.com/RFdeGroot/OMARemote"
 license=('MIT')
-depends=('omarchy' 'quickshell' 'hyprland' 'qt6-declarative' 'freerdp' 'libvncserver'
+depends=('omarchy' 'quickshell' 'hyprland' 'qt6-declarative' 'freerdp' 'libpng' 'libvncserver'
          'libxkbcommon' 'openssh' 'python' 'python-gobject' 'libsecret' 'coreutils' 'gnupg'
          'wl-clipboard' 'ffmpeg' 'wayland' 'libva' 'libglvnd' 'fontconfig')
 makedepends=('git' 'cmake' 'ninja' 'pkgconf' 'wayland-protocols' 'qt6-shadertools' 'libdrm' 'curl' 'xz')

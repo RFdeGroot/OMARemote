@@ -19,9 +19,35 @@ add_executable(link-test common/link-test.cpp)
 target_link_libraries(link-test PRIVATE omaremote-link)
 target_compile_options(link-test PRIVATE -Wall -Wextra)
 
-add_executable(omaremote-rdp rdp/main.cpp rdp/gfxguard.cpp)
-target_link_libraries(omaremote-rdp PRIVATE omaremote-link PkgConfig::FREERDP)
+# The clipboard on this side (gliff/seat.cpp, gliff/clipboard.cpp; RDP uses it too), through
+# ext-data-control (generated here).
+pkg_check_modules(WAYLAND REQUIRED IMPORTED_TARGET wayland-client)
+pkg_check_modules(WLPROTO REQUIRED wayland-protocols)
+pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
+find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
+set(DATA_CONTROL_XML ${WAYLAND_PROTOCOLS_DIR}/staging/ext-data-control/ext-data-control-v1.xml)
+set(PROTOCOL_GEN ${CMAKE_CURRENT_BINARY_DIR}/wayland)
+add_custom_command(
+  OUTPUT ${PROTOCOL_GEN}/ext-data-control-v1-client-protocol.h ${PROTOCOL_GEN}/ext-data-control-v1-protocol.c
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${PROTOCOL_GEN}
+  COMMAND ${WAYLAND_SCANNER} client-header ${DATA_CONTROL_XML} ${PROTOCOL_GEN}/ext-data-control-v1-client-protocol.h
+  COMMAND ${WAYLAND_SCANNER} private-code ${DATA_CONTROL_XML} ${PROTOCOL_GEN}/ext-data-control-v1-protocol.c
+  DEPENDS ${DATA_CONTROL_XML})
+add_library(omaremote-clipboard STATIC gliff/clipboard.cpp gliff/seat.cpp
+            ${PROTOCOL_GEN}/ext-data-control-v1-client-protocol.h ${PROTOCOL_GEN}/ext-data-control-v1-protocol.c)
+target_include_directories(omaremote-clipboard PRIVATE ${PROTOCOL_GEN})
+target_link_libraries(omaremote-clipboard PUBLIC omaremote-link PkgConfig::WAYLAND)
+target_compile_options(omaremote-clipboard PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
+pkg_check_modules(PNG REQUIRED IMPORTED_TARGET libpng)
+add_executable(omaremote-rdp rdp/main.cpp rdp/gfxguard.cpp rdp/clip.cpp)
+target_link_libraries(omaremote-rdp PRIVATE omaremote-link omaremote-clipboard PkgConfig::FREERDP PkgConfig::PNG)
 target_compile_options(omaremote-rdp PRIVATE -Wall -Wextra -Wno-unused-parameter)
+# rdp-clip-test: a small RDP server whose clipboard the tests drive (tests/test_rdp_clip.py).
+pkg_check_modules(FREERDP_SERVER REQUIRED IMPORTED_TARGET freerdp-server3)
+add_executable(rdp-clip-test rdp/clip-test.cpp rdp/clip.cpp)
+target_link_libraries(rdp-clip-test PRIVATE omaremote-link omaremote-clipboard PkgConfig::FREERDP PkgConfig::FREERDP_SERVER PkgConfig::PNG)
+target_compile_options(rdp-clip-test PRIVATE -Wall -Wextra -Wno-unused-parameter)
 add_executable(rdp-gfx-test rdp/gfxguard-test.cpp rdp/gfxguard.cpp)
 target_link_libraries(rdp-gfx-test PRIVATE omaremote-link PkgConfig::FREERDP)
 target_compile_options(rdp-gfx-test PRIVATE -Wall -Wextra)
@@ -83,24 +109,9 @@ target_compile_options(omaremote-ssh PRIVATE -Wall -Wextra -Wno-unused-parameter
 pkg_check_modules(AV REQUIRED IMPORTED_TARGET libavcodec libavutil)
 # Decoded surfaces handed to the UI as dmabufs: libva's export, libdrm's format codes.
 pkg_check_modules(VA REQUIRED IMPORTED_TARGET libva libdrm)
-pkg_check_modules(WAYLAND REQUIRED IMPORTED_TARGET wayland-client)
-pkg_check_modules(WLPROTO REQUIRED wayland-protocols)
-pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
-find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
-# The clipboard, through ext-data-control (generated here).
-set(DATA_CONTROL_XML ${WAYLAND_PROTOCOLS_DIR}/staging/ext-data-control/ext-data-control-v1.xml)
-set(PROTOCOL_GEN ${CMAKE_CURRENT_BINARY_DIR}/wayland)
-add_custom_command(
-  OUTPUT ${PROTOCOL_GEN}/ext-data-control-v1-client-protocol.h ${PROTOCOL_GEN}/ext-data-control-v1-protocol.c
-  COMMAND ${CMAKE_COMMAND} -E make_directory ${PROTOCOL_GEN}
-  COMMAND ${WAYLAND_SCANNER} client-header ${DATA_CONTROL_XML} ${PROTOCOL_GEN}/ext-data-control-v1-client-protocol.h
-  COMMAND ${WAYLAND_SCANNER} private-code ${DATA_CONTROL_XML} ${PROTOCOL_GEN}/ext-data-control-v1-protocol.c
-  DEPENDS ${DATA_CONTROL_XML})
-add_executable(omaremote-gliff gliff/main.cpp gliff/askpass.cpp gliff/seat.cpp gliff/clipboard.cpp
-               ${PROTOCOL_GEN}/ext-data-control-v1-client-protocol.h ${PROTOCOL_GEN}/ext-data-control-v1-protocol.c)
-target_include_directories(omaremote-gliff PRIVATE ${PROTOCOL_GEN})
+add_executable(omaremote-gliff gliff/main.cpp gliff/askpass.cpp)
 find_package(OpenMP REQUIRED COMPONENTS CXX)
-target_link_libraries(omaremote-gliff PRIVATE omaremote-link PkgConfig::AV PkgConfig::VA PkgConfig::WAYLAND
+target_link_libraries(omaremote-gliff PRIVATE omaremote-link omaremote-clipboard PkgConfig::AV PkgConfig::VA PkgConfig::WAYLAND
                       OpenMP::OpenMP_CXX)
 target_compile_options(omaremote-gliff PRIVATE -Wall -Wextra -Wno-unused-parameter)
 add_executable(gliff-proto-test gliff/test.cpp gliff/askpass.cpp gliff/clipboard.cpp gliff/seat.cpp common/link.cpp

@@ -41,6 +41,11 @@ class Static(unittest.TestCase):
             text = code(f.read())
         self.assertRegex(text, r"shareClipboard:[^\n]*\n[^\n]*clipboard !== false")
 
+    def test_rdp_and_gliff_sessions_keep_the_clipboard_themselves(self):
+        with open(os.path.join(HERE, "..", "ui", "SessionView.qml"), encoding="utf-8") as f:
+            text = code(f.read())
+        self.assertIn('protocol !== "gliff" && root.connection.protocol !== "rdp"', text)
+
     def test_only_vnc_keeps_the_clipboard_back_at_connect(self):
         with open(os.path.join(HERE, "..", "ui", "SessionView.qml"), encoding="utf-8") as f:
             text = code(f.read())
