@@ -634,10 +634,20 @@ Rectangle {
                     label: "Clipboard"
                     help: root.isGliff ? "Shared from your first copy after connecting. The host can read it without a paste"
                         : root.isSsh ? "Programs on the server (tmux, Neovim) may set it; copying a selection always works"
+                        : root.isRdp ? "Text and images, both ways, while the tab has the keyboard"
                         : "What the server copies arrives once the tab has the keyboard"
                     Check {
                         checked: !!root.d.clipboard
                         onToggled: root.set("clipboard", !checked)
+                    }
+                }
+                FormRow {
+                    label: "Copied files"
+                    visible: root.isRdp && !!root.d.clipboard
+                    help: "Files and folders too, both ways. The server can read the ones you copied. This computer only"
+                    Check {
+                        checked: root.d.clipboardFiles === true
+                        onToggled: root.set("clipboardFiles", !checked)
                     }
                 }
                 FormRow {

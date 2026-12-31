@@ -727,6 +727,13 @@ void Clipboard::onRequest(const ClipRequest& r)
 	serve(r.id, fd, true, 0);
 }
 
+int Clipboard::openOffered(uint32_t serial, uint64_t index) const
+{
+	if (!m_enabled || !m_localOffered || serial != m_localSerial || index >= m_offered.size() || m_localFiles[index].dir)
+		return -1;
+	return open_offered(m_rootFds[size_t(m_offered[index].root)], m_offered[index]);
+}
+
 void Clipboard::serve(uint32_t id, int fd, bool pipe, uint64_t total)
 {
 	auto o = std::make_unique<Outgoing>();

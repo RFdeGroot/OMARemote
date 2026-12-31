@@ -155,6 +155,9 @@ an audit after two sync findings in a row found six more), and add the class her
   still asks (wl-paste reads before it runs the watch command) and only skips storing it. So nothing is offered until the user copied
   something during the session, and a pending read that an offer waits for ends when the selection
   changes or the tab loses focus. (Gliff, 0.9.17)
+- **A copied file is a readable file.** A server may read any file it was offered, without a paste. So for
+  RDP files are a switch of their own (*Copied files*, off, this computer only), kept by FreeRDP's own feature
+  mask as well; only the offered files are ever opened, by the paths checked at the copy. (rdp/clip.cpp)
 - **What was offered can be taken back, and only that.** A clear, or a copy elsewhere while the view
   lacks the focus, withdraws from the host without reading the clipboard; the session process decides,
   so a copy made on the host is never wiped and a new view (tab to window) needs no memory of its own.

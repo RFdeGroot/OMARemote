@@ -71,7 +71,7 @@ group; with a credential set it keeps no `username`, `domain` or `savePassword`;
 Never exported or synced, and an incoming file can never set them: `LOCAL_KEYS` (connections) and
 `GROUP_LOCAL_SETTINGS` (group settings) in bin/omaremote-session. They hold who signs in and how
 (user names, domains, credential sets, keys, extra arguments) and the security switches
-(`ignoreCert`, `security`, `unlockAfter`, `clipboardPasswords`): a file from another system must never
+(`ignoreCert`, `security`, `unlockAfter`, `clipboardPasswords`, `clipboardFiles`): a file from another system must never
 be able to turn off a server check or send this system's credentials somewhere new.
 
 ## Sync folder and export files

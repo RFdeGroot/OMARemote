@@ -162,7 +162,7 @@ the packages to install:
 | --- | --- |
 | the app | `quickshell`, `python`, `libsecret`, `wl-clipboard`, `hyprland`, Omarchy's shell |
 | building the tab renderers | `cmake`, `ninja`, `gcc`, `pkgconf`, `qt6-declarative` |
-| RDP | `freerdp` (3.x) |
+| RDP | `freerdp` (3.x), `libpng` |
 | VNC | `libvncserver` (for libvncclient) |
 | SSH | `openssh`, `libxkbcommon`; `curl` and `xz` to build (see below) |
 | Gliff | `ffmpeg`, `libva`, `libglvnd`, `libdrm`, `wayland`, `wayland-protocols`, `qt6-shadertools` |
@@ -429,10 +429,13 @@ They come from the keyring and go over NLA as at every sign-in. OMARemote can do
 - Without a saved password, a reconnect asks for it as usual. Kerberos without a password, or a
   server set to always ask for the password, shows its lock or logon screen again after a reconnect.
 
-Clipboard text goes both ways, as with Windows' own client: what you copy is announced to the server and
-sent when it asks. That includes what a password manager copies, which Gliff and VNC hold back. When the
-clipboard here is cleared, or you copy something else while the session is not focused, the server loses
-what it was offered, and so when you switch Clipboard off; a copy made on the server itself stays there.
+Clipboard text and images go both ways, as with Windows' own client: what you copy is announced to the server and
+sent when it asks. *Copied files* (off until you switch it on, for one connection on this computer) adds files and
+folders, up to 4 GB: what you paste here is first fetched to `~/.cache/omaremote/clipboard/`, with its progress and a
+cancel button, and goes when the session ends. A server can forbid any of it. What is sent includes what a
+password manager copies, which Gliff and VNC hold back. When the clipboard here is cleared, or you copy
+something else while the session is not focused, the server loses what it was offered, and so when you switch
+Clipboard off; a copy made on the server itself stays there.
 
 ## VNC
 

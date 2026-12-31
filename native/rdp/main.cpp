@@ -11,6 +11,7 @@
 // Protocol: newline-terminated text lines, binary fields base64. See native/PROTOCOL.md.
 
 #include "../common/link.hpp"
+#include "clip.hpp"
 #include "gfxguard.hpp"
 #include "realm.hpp"
 
@@ -38,6 +39,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -50,6 +52,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -79,10 +82,8 @@ struct State
 	UINT32 sentW = 0, sentH = 0, sentScale = 0;
 	UINT64 lastLayoutAt = 0;
 
-	CliprdrClientContext* clip = nullptr;
-	bool clipReady = false;
-	std::string localClip;  // UTF-8 text the UI last copied
-	std::string remoteClip; // UTF-8 text last received from the server
+	std::unique_ptr<oma::RdpClip> clip; // with the connection's Clipboard on
+	bool focused = false;               // the view has the keyboard
 
 	// Cursor definitions by id, replayed when a UI attaches.
 	std::map<UINT32, std::string> cursors;
@@ -156,6 +157,9 @@ static bool open_socket(State* st)
 		st->clientEvent = st->link.attached()
 		                      ? CreateFileDescriptorEventW(nullptr, FALSE, FALSE, st->link.clientFd(), WINPR_FD_READ)
 		                      : nullptr;
+		// A UI that goes away takes the focus with it; a new one says whether it has it.
+		if (!st->link.attached() && st->clip)
+			st->clip->setFocused(st->focused = false);
 	};
 	return true;
 }
@@ -222,112 +226,6 @@ static UINT disp_caps(DispClientContext* disp, UINT32, UINT32, UINT32)
 	return CHANNEL_RC_OK;
 }
 
-// ---------------------------------------------------------------- clipboard (text)
-
-static UINT clip_send_format_list(State* st)
-{
-	CLIPRDR_FORMAT format = { CF_UNICODETEXT, nullptr };
-	CLIPRDR_FORMAT_LIST list = {};
-	list.common.msgType = CB_FORMAT_LIST;
-	list.numFormats = st->localClip.empty() ? 0 : 1;
-	list.formats = &format;
-	return st->clip->ClientFormatList(st->clip, &list);
-}
-
-static UINT clip_monitor_ready(CliprdrClientContext* clip, const CLIPRDR_MONITOR_READY*)
-{
-	State* st = state_of(static_cast<rdpContext*>(clip->custom));
-	CLIPRDR_GENERAL_CAPABILITY_SET general = {};
-	general.capabilitySetType = CB_CAPSTYPE_GENERAL;
-	general.capabilitySetLength = 12;
-	general.version = CB_CAPS_VERSION_2;
-	general.generalFlags = CB_USE_LONG_FORMAT_NAMES;
-	CLIPRDR_CAPABILITIES caps = {};
-	caps.cCapabilitiesSets = 1;
-	caps.capabilitySets = reinterpret_cast<CLIPRDR_CAPABILITY_SET*>(&general);
-	UINT rc = clip->ClientCapabilities(clip, &caps);
-	if (rc != CHANNEL_RC_OK)
-		return rc;
-	st->clipReady = true;
-	return clip_send_format_list(st);
-}
-
-static UINT clip_server_caps(CliprdrClientContext*, const CLIPRDR_CAPABILITIES*)
-{
-	return CHANNEL_RC_OK;
-}
-
-static UINT clip_server_format_list(CliprdrClientContext* clip, const CLIPRDR_FORMAT_LIST* list)
-{
-	CLIPRDR_FORMAT_LIST_RESPONSE response = {};
-	response.common.msgType = CB_FORMAT_LIST_RESPONSE;
-	response.common.msgFlags = CB_RESPONSE_OK;
-	UINT rc = clip->ClientFormatListResponse(clip, &response);
-	for (UINT32 i = 0; rc == CHANNEL_RC_OK && i < list->numFormats; i++)
-	{
-		if (list->formats[i].formatId == CF_UNICODETEXT)
-		{
-			CLIPRDR_FORMAT_DATA_REQUEST request = {};
-			request.common.msgType = CB_FORMAT_DATA_REQUEST;
-			request.requestedFormatId = CF_UNICODETEXT;
-			return clip->ClientFormatDataRequest(clip, &request);
-		}
-	}
-	return rc;
-}
-
-static UINT clip_server_format_list_response(CliprdrClientContext*, const CLIPRDR_FORMAT_LIST_RESPONSE*)
-{
-	return CHANNEL_RC_OK;
-}
-
-static UINT clip_server_data_request(CliprdrClientContext* clip, const CLIPRDR_FORMAT_DATA_REQUEST* request)
-{
-	State* st = state_of(static_cast<rdpContext*>(clip->custom));
-	CLIPRDR_FORMAT_DATA_RESPONSE response = {};
-	response.common.msgType = CB_FORMAT_DATA_RESPONSE;
-	WCHAR* wide = nullptr;
-	size_t chars = 0;
-	if (request->requestedFormatId == CF_UNICODETEXT && !st->localClip.empty())
-		wide = ConvertUtf8NToWCharAlloc(st->localClip.data(), st->localClip.size(), &chars);
-	if (wide)
-	{
-		response.common.msgFlags = CB_RESPONSE_OK;
-		response.common.dataLen = static_cast<UINT32>((chars + 1) * sizeof(WCHAR));
-		response.requestedFormatData = reinterpret_cast<const BYTE*>(wide);
-	}
-	else
-		response.common.msgFlags = CB_RESPONSE_FAIL;
-	const UINT rc = clip->ClientFormatDataResponse(clip, &response);
-	free(wide);
-	return rc;
-}
-
-static UINT clip_server_data_response(CliprdrClientContext* clip, const CLIPRDR_FORMAT_DATA_RESPONSE* response)
-{
-	State* st = state_of(static_cast<rdpContext*>(clip->custom));
-	if (response->common.msgFlags != CB_RESPONSE_OK || response->common.dataLen < 2)
-		return CHANNEL_RC_OK;
-	size_t len = 0;
-	char* utf8 = ConvertWCharNToUtf8Alloc(reinterpret_cast<const WCHAR*>(response->requestedFormatData),
-	                                      response->common.dataLen / sizeof(WCHAR), &len);
-	if (!utf8)
-		return CHANNEL_RC_OK;
-	std::string text(utf8, strnlen(utf8, len));
-	free(utf8);
-	if (text.size() > oma::kMaxClipBytes)
-	{
-		oma::log("clipboard: the server's text is larger than %zu bytes; not passed on", oma::kMaxClipBytes);
-		return CHANNEL_RC_OK;
-	}
-	// Windows line endings stay as they are: Linux apps cope, and a round trip stays exact.
-	// The remote now holds the clipboard: copying the last local text again must reach it.
-	st->remoteClip = text;
-	st->localClip.clear();
-	send_line(st, "clip " + b64(text));
-	return CHANNEL_RC_OK;
-}
-
 // ---------------------------------------------------------------- channels
 
 static void on_channel_connected(void* context, const ChannelConnectedEventArgs* e)
@@ -342,14 +240,8 @@ static void on_channel_connected(void* context, const ChannelConnectedEventArgs*
 	}
 	else if (strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME) == 0)
 	{
-		st->clip = static_cast<CliprdrClientContext*>(e->pInterface);
-		st->clip->custom = ctx;
-		st->clip->MonitorReady = clip_monitor_ready;
-		st->clip->ServerCapabilities = clip_server_caps;
-		st->clip->ServerFormatList = clip_server_format_list;
-		st->clip->ServerFormatListResponse = clip_server_format_list_response;
-		st->clip->ServerFormatDataRequest = clip_server_data_request;
-		st->clip->ServerFormatDataResponse = clip_server_data_response;
+		if (st->clip)
+			st->clip->attach(static_cast<CliprdrClientContext*>(e->pInterface));
 	}
 	else
 	{
@@ -372,8 +264,8 @@ static void on_channel_disconnected(void* context, const ChannelDisconnectedEven
 	}
 	else if (strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME) == 0)
 	{
-		st->clip = nullptr;
-		st->clipReady = false;
+		if (st->clip)
+			st->clip->detach();
 	}
 	else
 		freerdp_client_OnChannelDisconnectedEventHandler(context, e);
@@ -493,8 +385,16 @@ static void handle_line(rdpContext* ctx, const std::string& line)
 		if (code)
 			freerdp_input_send_keyboard_event_ex(input, num(1) != 0, FALSE, code);
 	}
-	else if (cmd == "focus" && live && w.size() >= 2)
-		freerdp_input_send_focus_in_event(input, static_cast<UINT16>(num(1)));
+	else if (cmd == "focus" || cmd == "blur")
+	{
+		st->focused = cmd == "focus";
+		if (st->clip)
+			st->clip->setFocused(st->focused);
+		if (st->focused && live && w.size() >= 2)
+			freerdp_input_send_focus_in_event(input, static_cast<UINT16>(num(1)));
+	}
+	else if (cmd == "clip-cancel" && w.size() >= 2 && st->clip)
+		st->clip->cancel(static_cast<uint32_t>(num(1)));
 	else if (cmd == "cad" && live)
 	{
 		const UINT32 keys[] = { 0x1D, 0x38, 0x53 | KBD_FLAGS_EXTENDED };
@@ -502,16 +402,6 @@ static void handle_line(rdpContext* ctx, const std::string& line)
 			freerdp_input_send_keyboard_event_ex(input, TRUE, FALSE, k);
 		for (int i = 2; i >= 0; i--)
 			freerdp_input_send_keyboard_event_ex(input, FALSE, FALSE, keys[i]);
-	}
-	else if (cmd == "clip" && w.size() >= 2)
-	{
-		std::string text = unb64(w[1]);
-		if (text.empty() ? st->localClip.empty() : (text == st->localClip || text == st->remoteClip))
-			return; // our own echo, nothing new, or nothing of ours to take back (a copy on the host stays)
-		st->localClip = text;
-		st->remoteClip.clear();
-		if (st->clip && st->clipReady)
-			clip_send_format_list(st);
 	}
 	else if (cmd == "disconnect")
 	{
@@ -865,6 +755,7 @@ static int exit_code_for(rdpContext* ctx)
 int main(int argc, char** argv)
 {
 	oma::limit_memory();
+	signal(SIGPIPE, SIG_IGN); // an application that closes a paste early
 	// Without arguments, FreeRDP reads them from stdin itself (one per line), so credentials
 	// never appear in the process list.
 	char stdinArg[] = "/args-from:stdin";
@@ -886,6 +777,13 @@ int main(int argc, char** argv)
 	{
 		freerdp_client_context_free(ctx);
 		return 128;
+	}
+	if (freerdp_settings_get_bool(ctx->settings, FreeRDP_RedirectClipboard))
+	{
+		const UINT32 may = freerdp_settings_get_uint32(ctx->settings, FreeRDP_ClipboardFeatureMask);
+		st->clip = std::make_unique<oma::RdpClip>([st](const std::string& line) { send_line(st, line); },
+		                                          (may & CLIPRDR_FLAG_LOCAL_TO_REMOTE_FILES) != 0,
+		                                          (may & CLIPRDR_FLAG_REMOTE_TO_LOCAL_FILES) != 0);
 	}
 	if (!open_socket(st) || freerdp_client_start(ctx) != 0)
 	{
@@ -932,6 +830,7 @@ int main(int argc, char** argv)
 	}
 
 	freerdp_client_stop(ctx);
+	st->clip.reset();
 	st->link.close();
 	freerdp_client_context_free(ctx);
 	return rc;

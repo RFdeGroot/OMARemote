@@ -147,6 +147,7 @@ DEFAULTS = {
     "multimon": False,       # not used since 0.9.12 (FreeRDP's /multimon fails on Hyprland); kept so files round-trip
     "clipboard": True,
     "clipboardPasswords": False,  # Gliff, VNC: what a password manager copies is shared too
+    "clipboardFiles": False,      # RDP: files too, both ways (text and images need only clipboard)
     "audio": "local",        # local | remote | off
     "microphone": False,
     "homeDrive": False,
@@ -380,13 +381,13 @@ def mark_connected(conn_id, path=LAST_CONNECTED):
 # itself (unlockAfter).
 LOCAL_KEYS = ("username", "domain", "credential", "savePassword", "gatewayUser", "gatewayDomain",
               "gatewaySavePassword", "extraArgs", "sshArgs", "sshKey", "lastConnected", "hotkey", "ignoreCert",
-              "security", "gliffServer", "unlockAfter", "notThisComputer", "clipboardPasswords")
+              "security", "gliffServer", "unlockAfter", "notThisComputer", "clipboardPasswords", "clipboardFiles")
 # Copied passwords is this machine's own too: it exposes the password manager here, whether or not
-# the connection signs in here, so no other system's file may switch it on. For one connection only
-# (not in SETTING_KEYS, and listed below only so a group's file cannot carry it): a group's setting
+# the connection signs in here, so no other system's file may switch it on. Copied files likewise.
+# For one connection only (not in SETTING_KEYS, and listed below only so a group's file cannot carry it): a group's setting
 # would let a synced move or a new connection get it.
 GROUP_LOCAL_SETTINGS = ("gatewayUser", "gatewayDomain", "extraArgs", "ignoreCert", "security", "unlockAfter",
-                        "clipboardPasswords")
+                        "clipboardPasswords", "clipboardFiles")
 # Where a connection signs in. A synced change to these, on a connection or group that signs in here
 # with a saved password or a credential set, waits for the user: it would send those credentials to
 # another server.
@@ -658,10 +659,10 @@ def _effective(conn, groups):
 def _signs_in_here(conn, groups):
     """Whether this system would send credentials to wherever the connection points: a saved
     password (the connection's or its gateway's), a credential set, its group's set, a chosen
-    SSH key (also written into ~/.ssh/omaremote.conf for that host), or what a password manager
-    copies (Copied passwords)."""
+    SSH key (also written into ~/.ssh/omaremote.conf for that host), what a password manager
+    copies (Copied passwords), or the files copied here."""
     if conn.get("savePassword") or conn.get("gatewaySavePassword") or (conn.get("sshKey") or "").strip() \
-            or conn.get("clipboardPasswords") is True:
+            or conn.get("clipboardPasswords") is True or conn.get("clipboardFiles") is True:
         return True
     mode = conn.get("credential") or "custom"
     if mode == "inherit":
@@ -4480,7 +4481,10 @@ def build_args(conn, password=None, auto_scale=100, tab=None, gateway_password=N
         args.append(f"/scale-device:{device_scale(scale)}")
 
     # Redirection.
-    args.append("+clipboard" if c["clipboard"] else "-clipboard")
+    if tab and c["clipboard"]:
+        args.append("/clipboard:files-to:" + ("all" if c.get("clipboardFiles") is True else "off"))
+    else:
+        args.append("+clipboard" if c["clipboard"] else "-clipboard")
     if c["audio"] == "local":
         args.append("/sound")
     elif c["audio"] == "remote":

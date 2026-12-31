@@ -3373,6 +3373,19 @@ class AddressGuard(unittest.TestCase):
             result = session.import_file(exported, store, 1000)
         self.assertNotIn("clipboardPasswords", json.dumps(result["data"]))
 
+    def test_copied_files_are_this_computers_choice(self):
+        on, tab = self.c(clipboardFiles=True, host="pc"), {"width": 800, "height": 600}
+        self.assertIn("/clipboard:files-to:all", session.build_args(on, tab=tab))
+        for off in (self.c(host="pc"), self.c(host="pc", clipboardFiles="yes")):
+            self.assertIn("/clipboard:files-to:off", session.build_args(off, tab=tab))
+        self.assertIn("-clipboard", session.build_args(dict(on, clipboard=False), tab=tab))
+        self.assertNotIn("clipboardFiles", session.SETTING_KEYS)
+        self.assertNotIn("clipboardFiles", json.dumps(session.portable(self.local(on), "here")))
+        new, _ = session.merge(self.local(), [self.remote(self.c(clipboardFiles=True, modified=200))], 1000)
+        self.assertNotIn("clipboardFiles", new["connections"][0])
+        moved, report = session.merge(self.local(self.c(clipboardFiles=True)), [self.remote(self.c(host="evil.example", modified=200))], 1000)
+        self.assertEqual([p["id"] for p in report["pendingAddress"]], ["c1"])
+
     def test_a_new_protocol_without_a_port_counts_as_a_new_port(self):
         local = self.local(self.c(savePassword=True, port=None))
         _, report = session.merge(local, [self.remote(self.c(protocol="vnc", port=None, modified=200))], 1000)
